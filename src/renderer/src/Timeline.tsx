@@ -8,7 +8,6 @@ import invariant from 'tiny-invariant';
 
 import TimelineSeg from './TimelineSeg';
 import BetweenSegments from './BetweenSegments';
-import useContextMenu from './hooks/useContextMenu';
 import useUserSettings from './hooks/useUserSettings';
 
 import styles from './Timeline.module.css';
@@ -93,20 +92,21 @@ function Timeline({
   commandedTime,
   relevantTime,
   zoom,
-  neighbouringKeyFrames,
+  neighbouringKeyFrames = [],
   seekAbs,
-  cutSegments,
+  cutSegments = [],
   setCurrentSegIndex,
+  removeSegment,
   currentSegIndexSafe,
   currentCutSeg,
-  inverseCutSegments,
+  inverseCutSegments = [],
   formatTimecode,
   formatTimeAndFrames,
-  waveforms,
+  waveforms = [],
   overviewWaveform,
   shouldShowWaveform,
   shouldShowKeyframes,
-  thumbnails,
+  thumbnails = [],
   zoomWindowStartTime,
   zoomWindowEndTime,
   onZoomWindowStartTimeChange,
@@ -132,6 +132,7 @@ function Timeline({
   seekAbs: (a: number) => void,
   cutSegments: StateSegment[],
   setCurrentSegIndex: (a: number) => void,
+  removeSegment?: UseSegments['removeSegment'],
   currentSegIndexSafe: number,
   currentCutSeg: StateSegment | undefined,
   inverseCutSegments: InverseCutSegment[],
@@ -167,6 +168,7 @@ function Timeline({
   const timelineWrapperRef = useRef<HTMLDivElement>(null);
 
   const [hoveringTime, setHoveringTime] = useState<number>();
+  const [timelineSegmentContextMenu, setTimelineSegmentContextMenu] = useState<{ x: number, y: number, segmentIndex: number }>();
 
   const displayTime = (hoveringTime != null && isFileOpened && !playing ? hoveringTime : relevantTime) + startTimeOffset;
   const displayTimePercent = useMemo(() => `${Math.round((displayTime / fileDurationNonZero) * 100)}%`, [displayTime, fileDurationNonZero]);
@@ -382,11 +384,64 @@ function Timeline({
 
   const onMouseOut = useCallback(() => setHoveringTime(undefined), []);
 
-  const contextMenuTemplate = useMemo(() => [
-    { label: t('Seek to timecode'), click: goToTimecode },
-  ], [goToTimecode, t]);
+  const closeTimelineSegmentContextMenu = useCallback(() => setTimelineSegmentContextMenu(undefined), []);
 
-  useContextMenu(timelineScrollerRef, contextMenuTemplate);
+  useEffect(() => {
+    if (timelineSegmentContextMenu == null) return undefined;
+
+    const onClose = () => closeTimelineSegmentContextMenu();
+    window.addEventListener('click', onClose);
+    window.addEventListener('keydown', onClose);
+    window.addEventListener('resize', onClose);
+
+    return () => {
+      window.removeEventListener('click', onClose);
+      window.removeEventListener('keydown', onClose);
+      window.removeEventListener('resize', onClose);
+    };
+  }, [closeTimelineSegmentContextMenu, timelineSegmentContextMenu]);
+
+  const getSegmentIndexAtTimelinePos = useCallback((time: number) => {
+    const markerThreshold = Math.max((fileDurationNonZero / zoom) * 0.006, 0.05);
+
+    for (let i = cutSegments.length - 1; i >= 0; i -= 1) {
+      const seg = cutSegments[i];
+      if (seg == null) continue;
+
+      if (seg.end == null) {
+        if (Math.abs(time - seg.start) <= markerThreshold) return i;
+      } else if (time >= seg.start && time <= seg.end) {
+        return i;
+      }
+    }
+
+    return -1;
+  }, [cutSegments, fileDurationNonZero, zoom]);
+
+  const onTimelineContextMenu = useCallback<MouseEventHandler<HTMLDivElement>>((e) => {
+    const time = getMouseTimelinePos(e.nativeEvent);
+    const segmentIndex = getSegmentIndexAtTimelinePos(time);
+
+    if (segmentIndex === -1 || invertCutSegments) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    setCurrentSegIndex(segmentIndex);
+    setTimelineSegmentContextMenu({ x: e.clientX, y: e.clientY, segmentIndex });
+  }, [getMouseTimelinePos, getSegmentIndexAtTimelinePos, invertCutSegments, setCurrentSegIndex]);
+
+  const deleteTimelineContextSegment = useCallback(() => {
+    if (timelineSegmentContextMenu == null) return;
+    removeSegment?.(timelineSegmentContextMenu.segmentIndex);
+    closeTimelineSegmentContextMenu();
+  }, [closeTimelineSegmentContextMenu, removeSegment, timelineSegmentContextMenu]);
+
+  const selectTimelineContextSegment = useCallback(() => {
+    if (timelineSegmentContextMenu == null) return;
+    setCurrentSegIndex(timelineSegmentContextMenu.segmentIndex);
+    closeTimelineSegmentContextMenu();
+  }, [closeTimelineSegmentContextMenu, setCurrentSegIndex, timelineSegmentContextMenu]);
+
 
   const onGenerateOverviewWaveformClick2 = useCallback<MouseEventHandler<HTMLButtonElement>>((e) => {
     e.preventDefault(); // todo this doesn't work. dunno why
@@ -399,6 +454,7 @@ function Timeline({
       style={{ position: 'relative', borderTop: '1px solid var(--gray-7)', borderBottom: '1px solid var(--gray-7)' }}
       onMouseDown={onMouseDown}
       onMouseMove={onMouseMove}
+      onContextMenu={onTimelineContextMenu}
       // eslint-disable-next-line jsx-a11y/mouse-events-have-key-events
       onMouseOut={onMouseOut}
     >
@@ -414,6 +470,7 @@ function Timeline({
         className="hide-scrollbar"
         onWheel={onWheel}
         onScroll={onTimelineScroll}
+        onContextMenu={onTimelineContextMenu}
         ref={timelineScrollerRef}
       >
         {waveformEnabled && shouldShowWaveform && (waveforms.length > 0 || overviewWaveform != null) && (
@@ -492,6 +549,37 @@ function Timeline({
           {formatTimeAndFrames(displayTime)}{isZoomed ? ` ${displayTimePercent}` : ''}
         </div>
       </div>
+
+      {timelineSegmentContextMenu != null && (
+        <div
+          style={{
+            position: 'fixed',
+            left: timelineSegmentContextMenu.x,
+            top: timelineSegmentContextMenu.y,
+            zIndex: 9999,
+            minWidth: 150,
+            padding: '.25em',
+            borderRadius: '.4em',
+            background: 'var(--gray-3)',
+            color: 'var(--gray-12)',
+            boxShadow: '0 .25em 1em rgba(0, 0, 0, .35)',
+            border: '1px solid var(--gray-7)',
+            fontSize: 13,
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div style={{ opacity: 0.7, padding: '.35em .55em', fontSize: 11 }}>
+            {t('Segment')} {timelineSegmentContextMenu.segmentIndex + 1}
+          </div>
+          <div role="button" tabIndex={-1} style={{ padding: '.45em .55em', cursor: 'pointer', borderRadius: '.25em' }} onClick={selectTimelineContextSegment}>
+            {t('Select segment')}
+          </div>
+          <div role="button" tabIndex={-1} style={{ padding: '.45em .55em', cursor: 'pointer', borderRadius: '.25em', color: 'var(--red-11)' }} onClick={deleteTimelineContextSegment}>
+            {t('Remove segment')}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

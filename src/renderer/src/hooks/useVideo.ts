@@ -5,8 +5,8 @@ import { showPlaybackFailedMessage } from '../swal';
 
 export default ({ filePath }: { filePath: string | undefined }) => {
   const [commandedTime, setCommandedTimeRaw] = useState(0);
-  const [playbackRate, setPlaybackRateState] = useState(1);
-  const [outputPlaybackRate, setOutputPlaybackRateState] = useState(1);
+  const [playbackRate, setPlaybackRateState] = useState(() => Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
+  const [outputPlaybackRate, setOutputPlaybackRateState] = useState(() => Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
   const [playerTime, setPlayerTime] = useState<number>();
   const [playbackMode, setPlaybackModeState] = useState<PlaybackMode>();
   const playbackModeRef = useRef<PlaybackMode>();
@@ -21,10 +21,15 @@ export default ({ filePath }: { filePath: string | undefined }) => {
 
   const setPlaybackRate = useCallback((rate: number) => {
     if (videoRef.current) videoRef.current.playbackRate = rate;
+    window.localStorage.setItem('llcRememberedPlaybackRate', String(rate));
     setPlaybackRateState(rate);
   }, []);
 
   const setOutputPlaybackRate = useCallback((rate: number) => {
+    window.localStorage.setItem('llcRememberedPlaybackRate', String(rate));
+    window.localStorage.setItem('llcRememberedPlaybackRate', String(rate));
+    window.localStorage.setItem('llcRememberedPlaybackRate', String(rate));
+    window.localStorage.setItem('llcRememberedPlaybackRate', String(rate));
     setOutputPlaybackRateState(rate);
     if (videoRef.current) videoRef.current.playbackRate = rate;
   }, []);
@@ -160,3 +165,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
     setPlayerTime,
   };
 };
+
+
+
+

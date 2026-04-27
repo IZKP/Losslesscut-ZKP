@@ -9,6 +9,7 @@ import { produce } from 'immer';
 import screenfull from 'screenfull';
 import type { IpcRendererEvent } from 'electron';
 import { IoMdMenu } from 'react-icons/io';
+
 import fromPairs from 'lodash/fromPairs';
 import sum from 'lodash/sum';
 import invariant from 'tiny-invariant';
@@ -78,7 +79,6 @@ import {
   shootConfetti,
   isMasBuild,
   readFileStats,
-  makeSourceFileAccessError,
 } from './util';
 import getSwal, { errorToast, showPlaybackFailedMessage } from './swal';
 import { adjustRate } from './util/rate-calculator';
@@ -115,23 +115,17 @@ import GenericDialog, { useDialog } from './components/GenericDialog';
 import useHtml5ify from './hooks/useHtml5ify';
 import WhatsNew from './components/WhatsNew';
 import mainApi from './mainApi.js';
-import type { AppEvent } from '../../main/index.js';
-import { appName } from '../../main/common.js';
 
 const electron = window.require('electron');
 const { lstat } = window.require('fs/promises');
 const { parse: parsePath, join: pathJoin, basename, dirname } = window.require('path');
 
-const { hasDisabledNetworking, pathToFileURL, lossyMode, isLinux } = window.require('@electron/remote').require('./index.js');
+const { hasDisabledNetworking, pathToFileURL, lossyMode } = window.require('@electron/remote').require('./index.js');
 
 
 const hevcPlaybackSupportedPromise = doesPlayerSupportHevcPlayback();
 // eslint-disable-next-line unicorn/prefer-top-level-await
 hevcPlaybackSupportedPromise.catch((err) => console.error(err));
-
-function emitEvent(appEvent: AppEvent) {
-  electron.ipcRenderer.send('appEvent', appEvent satisfies AppEvent);
-}
 
 function App() {
   const { t } = useTranslation();
@@ -164,7 +158,6 @@ function App() {
   const { fileFormat, setFileFormat, detectedFileFormat, setDetectedFileFormat, isCustomFormatSelected } = useFileFormatState();
 
   // State per application launch
-  const [ffmpegInfo, setFfmpegInfo] = useState<Awaited<ReturnType<typeof runStartupCheck>>>();
   const lastOpenedPathRef = useRef<string>();
   const [showRightBar, setShowRightBar] = useState(true);
   const [lastCommandsVisible, setLastCommandsVisible] = useState(false);
@@ -178,17 +171,18 @@ function App() {
   const [mediaSourceQuality, setMediaSourceQuality] = useState(0);
   const [encBitrate, setEncBitrate] = useState<number | undefined>();
   const [exportCount, setExportCount] = useState(0);
-  const [maxKeyframes, setMaxKeyframes] = useState(10000);
+  const [maxKeyframes, setMaxKeyframes] = useState(1000);
 
   const incrementMediaSourceQuality = useCallback(() => setMediaSourceQuality((v) => (v + 1) % mediaSourceQualities.length), []);
 
   // Batch state / concat files
   const [batchFiles, setBatchFiles] = useState<BatchFile[]>([]);
   const [selectedBatchFiles, setSelectedBatchFiles] = useState<string[]>([]);
+  const [folderPlaylistFiles, setFolderPlaylistFiles] = useState<BatchFile[]>([]);
 
   const allUserSettings = useUserSettingsRoot();
-  const { captureFormat, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel } = allUserSettings.settings;
-  const { setCaptureFormat, setCustomOutDir, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, prefersReducedMotion, customOutDir } = allUserSettings;
+  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion } = allUserSettings.settings;
+  const { setCaptureFormat, setCustomOutDir, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, prefersReducedMotion } = allUserSettings;
 
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(!simpleMode);
 
@@ -201,6 +195,59 @@ function App() {
 
   const { working, setWorking, workingRef, abortWorking } = useLoading();
   const { videoRef, videoContainerRef, playbackRate, setPlaybackRate, outputPlaybackRate, setOutputPlaybackRate, commandedTime, seekAbs, playingRef, getRelevantTime, setPlaying, onSeeked, relevantTime, onStartPlaying, setCommandedTime, setOutputPlaybackRateState, commandedTimeRef, onStopPlaying, onVideoAbort, playerTime, setPlayerTime, playbackMode, setPlaybackMode, playbackModeRef, playing, play, pause, seekRel } = useVideo({ filePath });
+  const [fullscreenUiVisible, setFullscreenUiVisible] = useState(true);
+  const [fullscreenActive, setFullscreenActive] = useState(false);
+  const [fullscreenLeftBarVisible, setFullscreenLeftBarVisible] = useState(false);
+  const [fullscreenRightBarVisible, setFullscreenRightBarVisible] = useState(false);
+  const [fullscreenBottomHover, setFullscreenBottomHover] = useState(false);
+  const fullscreenUiHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const fullscreenCursorHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const showFullscreenUiTemporarily = useCallback(() => {
+    setFullscreenUiVisible(true);
+    if (fullscreenUiHideTimerRef.current != null) clearTimeout(fullscreenUiHideTimerRef.current);
+    fullscreenUiHideTimerRef.current = setTimeout(() => {
+      if (screenfull.isEnabled && screenfull.isFullscreen) setFullscreenUiVisible(false);
+    }, 350);
+  }, []);
+
+  useEffect(() => {
+    const onMove = (event: MouseEvent) => {
+      if (screenfull.isEnabled && screenfull.isFullscreen) {
+        const nearBottom = event.clientY >= window.innerHeight - 170;
+        const nearLeft = event.clientX <= leftBarWidth + 30;
+        const nearRight = event.clientX >= window.innerWidth - rightBarWidth - 30;
+
+        setFullscreenLeftBarVisible(nearLeft);
+        setFullscreenRightBarVisible(nearRight);
+        setFullscreenBottomHover(nearBottom);
+
+        if (nearBottom) showFullscreenUiTemporarily();
+
+        document.body.style.cursor = 'default';
+        if (fullscreenCursorHideTimerRef.current != null) clearTimeout(fullscreenCursorHideTimerRef.current);
+        fullscreenCursorHideTimerRef.current = setTimeout(() => {
+          if (screenfull.isEnabled && screenfull.isFullscreen) document.body.style.cursor = 'none';
+        }, 500);
+      } else {
+        setFullscreenLeftBarVisible(false);
+        setFullscreenRightBarVisible(false);
+        setFullscreenBottomHover(false);
+        document.body.style.cursor = 'default';
+      }
+    };
+
+    const onFullscreenChange = () => setFullscreenActive(screenfull.isEnabled && screenfull.isFullscreen);
+
+    document.addEventListener('mousemove', onMove);
+    if (screenfull.isEnabled) screenfull.on('change', onFullscreenChange);
+
+    return () => {
+      document.removeEventListener('mousemove', onMove);
+      if (screenfull.isEnabled) screenfull.off('change', onFullscreenChange);
+      document.body.style.cursor = 'default';
+    };
+  }, [showFullscreenUiTemporarily]);
   const { timecodePlaceholder, formatTimecode, formatTimeAndFrames, parseTimecode, getFrameCount, promptTimecode } = useTimecode({ detectedFps, timecodeFormat, showGenericDialog });
   const { loadSubtitle, subtitlesByStreamId, setSubtitlesByStreamId } = useSubtitles();
 
@@ -228,7 +275,37 @@ function App() {
     electron.ipcRenderer.send('setLanguage', language);
   }, [language]);
 
+
   const isFileOpened = !!filePath;
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!filePath) {
+      setFolderPlaylistFiles([]);
+      return undefined;
+    }
+
+    (async () => {
+      try {
+        const dir = dirname(filePath);
+        const files = await readDirRecursively(dir);
+        const videoFiles = files
+          .filter((path) => /\.(mp4|m4v|mov|mkv|webm|avi|wmv|flv|ts|mts|m2ts|mpg|mpeg|3gp|ogv)$/i.test(path))
+          .sort((a, b) => basename(a).localeCompare(basename(b), 'en-US', { numeric: true }))
+          .map((path) => ({ path, name: basename(path) }));
+
+        if (!cancelled) setFolderPlaylistFiles(videoFiles);
+      } catch (err) {
+        console.error('Failed to scan folder playlist', err);
+        if (!cancelled) setFolderPlaylistFiles([{ path: filePath, name: basename(filePath) }]);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filePath]);
 
   const onOutputFormatUserChange = useCallback((newFormat: string) => {
     setFileFormat(newFormat);
@@ -260,9 +337,7 @@ function App() {
 
   const showOsNotification = useCallback((text: string) => {
     if (hideOsNotifications == null) {
-      // on Linux app name is not shown in notification, see https://github.com/mifi/lossless-cut/issues/2794
-      if (isLinux) mainApi.sendOsNotification({ title: appName, body: text });
-      else mainApi.sendOsNotification({ title: text });
+      mainApi.sendOsNotification({ title: text });
     }
   }, [hideOsNotifications]);
 
@@ -346,7 +421,7 @@ function App() {
 
   const {
     cutSegments, cutSegmentsHistory, createSegmentsFromKeyframes, shuffleSegments, detectBlackScenes, detectSilentScenes, detectSceneChanges, removeSegment, invertAllSegments, fillSegmentsGaps, combineOverlappingSegments, combineSelectedSegments, shiftAllSegmentTimes, alignSegmentTimesToKeyframes, updateSegOrder, updateSegOrders, reorderSegsByStartTime, addSegment, setCutStart, setCutEnd, labelSegment, splitCurrentSegment, focusSegmentAtCursor, selectSegmentsAtCursor, createNumSegments, createFixedDurationSegments, createFixedByteSizedSegments, createRandomSegments, getSegEstimatedSize, haveInvalidSegs, currentSegIndexSafe, currentCutSeg, inverseCutSegments, clearSegments, clearSegColorCounter, loadCutSegments, setCutTime, setCurrentSegIndex, labelSelectedSegments, deselectAllSegments, selectAllSegments, selectOnlyCurrentSegment, toggleCurrentSegmentSelected, invertSelectedSegments, removeSelectedSegments, selectSegmentsByLabel, selectSegmentsByExpr, selectAllMarkers, mutateSegmentsByExpr, toggleSegmentSelected, selectOnlySegment, selectedSegments, segmentsOrInverse, segmentsToExport, duplicateCurrentSegment, duplicateSegment, updateSegAtIndex, findSegmentsAtCursor, maybeCreateFullLengthSegment, currentCutSegOrWholeTimeline, segColorCounter,
-  } = useSegments({ filePath, workingRef, setWorking, setProgress, videoStream: activeVideoStream, fileDuration, getRelevantTime, maxLabelLength, checkFileOpened, invertCutSegments, segmentsToChaptersOnly, timecodePlaceholder, parseTimecode, appendFfmpegCommandLog, fileDurationNonZero, mainFileMeta: mainFileMeta?.ffprobeMeta, seekAbs, activeVideoStreamIndex, activeAudioStreamIndexes, handleError, showGenericDialog, simpleMode, ffmpegHwaccel });
+  } = useSegments({ filePath, workingRef, setWorking, setProgress, videoStream: activeVideoStream, fileDuration, getRelevantTime, maxLabelLength, checkFileOpened, invertCutSegments, segmentsToChaptersOnly, timecodePlaceholder, parseTimecode, appendFfmpegCommandLog, fileDurationNonZero, mainFileMeta: mainFileMeta?.ffprobeMeta, seekAbs, activeVideoStreamIndex, activeAudioStreamIndexes, handleError, showGenericDialog });
 
   const { getEdlFilePath, projectFileSavePath, getProjectFileSavePath } = useSegmentsAutoSave({ autoSaveProjectFile, storeProjectInWorkingDir, filePath, customOutDir, cutSegments });
 
@@ -453,7 +528,15 @@ function App() {
     if (newOutDir) setCustomOutDir(newOutDir);
   }, [outputDir, setCustomOutDir]);
 
-  const ensureWritableOutDirWithFilePath = useCallback(async ({ outDir }: { outDir: string | undefined }) => ensureWritableOutDir({ inputPath: filePath, outDir }), [ensureWritableOutDir, filePath]);
+  const clearOutDir = useCallback(async () => {
+    try {
+      await ensureWritableOutDir({ inputPath: filePath, outDir: undefined });
+      setCustomOutDir(undefined);
+    } catch (err) {
+      if (err instanceof DirectoryAccessDeclinedError) return;
+      throw err;
+    }
+  }, [ensureWritableOutDir, filePath, setCustomOutDir]);
 
   const toggleStoreProjectInWorkingDir = useCallback(async () => {
     const newValue = !storeProjectInWorkingDir;
@@ -473,9 +556,9 @@ function App() {
     const { settings, ...rest } = allUserSettings;
 
     return {
-      ...settings, ...rest, toggleCaptureFormat, changeOutDir, toggleKeyframeCut, toggleExportConfirmEnabled, toggleSimpleMode, toggleSafeOutputFileName, effectiveExportMode, ensureWritableOutDirWithFilePath,
+      ...settings, ...rest, toggleCaptureFormat, changeOutDir, toggleKeyframeCut, toggleExportConfirmEnabled, toggleSimpleMode, toggleSafeOutputFileName, effectiveExportMode,
     };
-  }, [allUserSettings, changeOutDir, effectiveExportMode, ensureWritableOutDirWithFilePath, toggleCaptureFormat, toggleExportConfirmEnabled, toggleKeyframeCut, toggleSafeOutputFileName, toggleSimpleMode]);
+  }, [allUserSettings, changeOutDir, effectiveExportMode, toggleCaptureFormat, toggleExportConfirmEnabled, toggleKeyframeCut, toggleSafeOutputFileName, toggleSimpleMode]);
 
   const segColorsContext = useMemo<SegColorsContextType>(() => ({
     getSegColor: (seg: SegmentColorIndex | undefined) => {
@@ -586,7 +669,7 @@ function App() {
 
   const {
     concatFiles, html5ifyDummy, cutMultiple, concatCutSegments, html5ify, fixInvalidDuration, extractStreams, tryDeleteFiles,
-  } = useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate: encBitrate, appendFfmpegCommandLog, ffmpegHwaccel });
+  } = useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate: encBitrate, appendFfmpegCommandLog });
 
   const { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoadWithPreferences } = useHtml5ify({
     filePath, hasVideo, hasAudio, workingRef, setWorking, ensureWritableOutDir, customOutDir, batchFiles, enableAutoHtml5ify, setProgress, html5ify, html5ifyDummy, withErrorHandling, showGenericDialog,
@@ -635,7 +718,8 @@ function App() {
     const video = videoRef.current;
     setCommandedTime(0);
     video!.currentTime = 0;
-    setPlaybackRate(1);
+    setTimeout(() => play(), 250);
+    setPlaybackRate(Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
 
     // setWorking();
     setPreviewFilePath(undefined);
@@ -668,7 +752,7 @@ function App() {
     setActiveSubtitleStreamIndex(undefined);
     setHideCompatPlayer(false);
     setExportConfirmOpen(false);
-    setOutputPlaybackRateState(1);
+    setOutputPlaybackRateState(Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
     setCurrentFileExportCount(0);
   }, [videoRef, setCommandedTime, setPlaybackRate, setPreviewFilePath, setUsingDummyVideo, setPlaying, playingRef, setPlaybackMode, cutSegmentsHistory, setDetectedFileFormat, setCopyStreamIdsByFile, setThumbnails, setSubtitlesByStreamId, setOutputPlaybackRateState]);
 
@@ -820,8 +904,8 @@ function App() {
   const commonSettings = useMemo(() => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { keyBindings: _keyBindings, ...rest } = allUserSettings.settings;
-    return { ...rest, ffmpegVersion: ffmpegInfo?.program_version.version };
-  }, [allUserSettings.settings, ffmpegInfo?.program_version.version]);
+    return rest;
+  }, [allUserSettings]);
 
   const openSendReportDialogWithState = useCallback(async (err?: unknown) => {
     const state = {
@@ -919,13 +1003,7 @@ function App() {
         chaptersFromSegments = await createChaptersFromSegments({ segmentPaths: paths, chapterNames });
       }
 
-      let inputSize: number;
-      try {
-        inputSize = sum(await readFileSizes(paths));
-      } catch (err) {
-        console.warn('Unable to read input file sizes', err);
-        throw makeSourceFileAccessError();
-      }
+      const inputSize = sum(await readFileSizes(paths));
 
       // console.log('merge', paths);
       const metadataFromPath = paths[0];
@@ -968,11 +1046,6 @@ function App() {
 
       if (err instanceof OutputNotWritableError) {
         showOutputNotWritable();
-        return;
-      }
-
-      if (err instanceof UserFacingError) {
-        errorToast(err.message);
         return;
       }
 
@@ -1034,7 +1107,6 @@ function App() {
 
   const onExportConfirm = useCallback(async () => {
     invariant(filePath != null && outputDir != null);
-    emitEvent({ eventName: 'export-start', path: filePath });
 
     if (numStreamsToCopy === 0) {
       errorToast(i18n.t('No tracks selected for export'));
@@ -1186,9 +1258,7 @@ function App() {
       }
 
       // Note: this should be after cleanup, so we don't accidentally open two dialogs at the same time, leading to error *and* success dialog simultaneously https://github.com/mifi/lossless-cut/issues/2609
-      const exportedPaths = willMerge && mergedOutFilePath != null ? [mergedOutFilePath] : outFiles.map((f) => f.path);
-      const [revealPath] = exportedPaths;
-      invariant(revealPath != null);
+      const revealPath = willMerge && mergedOutFilePath != null ? mergedOutFilePath : outFiles[0]!.path;
       if (!hideAllNotifications) {
         showOsNotification(i18n.t('Export finished'));
         openCutFinishedDialog({ filePath: revealPath, warnings: [...warnings], notices: [...notices] });
@@ -1196,11 +1266,7 @@ function App() {
 
       setExportCount((c) => c + 1);
       setCurrentFileExportCount((c) => c + 1);
-
-      emitEvent({ eventName: 'export-complete', paths: exportedPaths });
     } catch (err) {
-      emitEvent({ eventName: 'export-complete' });
-
       if (isAbortedError(err)) return;
 
       showOsNotification(i18n.t('Failed to export'));
@@ -1221,11 +1287,6 @@ function App() {
 
       if (err instanceof OutputNotWritableError) {
         showOutputNotWritable();
-        return;
-      }
-
-      if (err instanceof UserFacingError) {
-        errorToast(err.message);
         return;
       }
 
@@ -1617,6 +1678,18 @@ function App() {
     else setSelectedBatchFiles([path]);
   }, [batchOpenSingleFile, selectedBatchFiles]);
 
+  const onFolderPlaylistFileSelect = useCallback((path: string) => {
+    batchOpenSingleFile(path);
+  }, [batchOpenSingleFile]);
+
+  const addFolderPlaylistFileToBatch = useCallback((path: string) => {
+    setBatchFiles((existingBatchFiles) => {
+      if (existingBatchFiles.some((batchFile) => batchFile.path === path)) return existingBatchFiles;
+      return [...existingBatchFiles, { path, name: basename(path) }];
+    });
+    setSelectedBatchFiles([path]);
+  }, []);
+
   const goToTimecode = useCallback(async () => {
     if (!filePath) return;
     const timecode = await promptTimecode({
@@ -1930,7 +2003,7 @@ function App() {
         return;
       }
       invariant(videoContainerRef.current != null);
-      await screenfull.toggle(videoContainerRef.current, { navigationUI: 'hide' });
+      await screenfull.toggle(document.documentElement, { navigationUI: 'hide' });
     } catch (err) {
       console.error('Failed to toggle fullscreen', err);
     }
@@ -2268,7 +2341,7 @@ function App() {
   }, [checkFileOpened, detectedFps, fileDuration, loadCutSegments, withErrorHandling]);
 
   useEffect(() => {
-    const openFiles = async (filePaths: string[]) => userOpenFiles(filePaths.map((p) => resolvePathIfNeeded(p)));
+    const openFiles = (filePaths: string[]) => { userOpenFiles(filePaths.map((p) => resolvePathIfNeeded(p))); };
 
     async function actionWithCatch(fn: () => Promise<void>) {
       try {
@@ -2306,6 +2379,7 @@ function App() {
       // all main actions (no arguments):
       ...Object.entries(mainActions).map(([key, fn]) => [
         key,
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
         async () => {
           fn();
         },
@@ -2408,9 +2482,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    (async () => {
-      setFfmpegInfo(await runStartupCheck({ onError: ({ title, message }) => setGenericError({ title, err: message }) }));
-    })();
+    runStartupCheck({ onError: ({ title, message }) => setGenericError({ title, err: message }) });
   }, [customFfPath, setGenericError]);
 
   const appContext = useMemo<AppContextType>(() => ({
@@ -2424,7 +2496,7 @@ function App() {
   }), [confirmDialog, handleError, keyboardLayoutMap, setWorking, showGenericDialog, updateKeyboardLayout, working]);
 
 
-  const showLeftBar = batchFiles.length > 0;
+  const showLeftBar = batchFiles.length > 0 || folderPlaylistFiles.length > 0 || isFileOpened;
 
   function renderSubtitles() {
     if (!activeSubtitle) return null;
@@ -2448,12 +2520,14 @@ function App() {
         <SegColorsContext.Provider value={segColorsContext}>
           <UserSettingsContext.Provider value={userSettingsContext}>
             <div className={rootClass} style={rootStyle} id="app-root">
-              <TopMenu
-                filePath={filePath}
+              <div style={{ opacity: fullscreenActive ? 0 : 1, transition: 'opacity 0.2s ease', pointerEvents: fullscreenActive ? 'none' : 'auto' }}>
+                <TopMenu
+                  filePath={filePath}
                 fileFormat={fileFormat}
                 changeEnabledStreamsFilter={changeEnabledStreamsFilter}
                 applyEnabledStreamsFilter={applyEnabledStreamsFilter}
                 enabledStreamsFilter={enabledStreamsFilter}
+                clearOutDir={clearOutDir}
                 isCustomFormatSelected={isCustomFormatSelected}
                 renderOutFmt={renderOutFmt}
                 toggleSettings={toggleSettings}
@@ -2461,12 +2535,12 @@ function App() {
                 numStreamsTotal={numStreamsTotal}
                 setStreamsSelectorShown={setStreamsSelectorShown}
                 selectedSegments={segmentsOrInverse.selected}
-                toggleDarkMode={toggleDarkMode}
-              />
+                  toggleDarkMode={toggleDarkMode}
+                />
+              </div>
 
-              <div style={{ flexGrow: 1, display: 'flex', overflowY: 'hidden' }}>
-                <AnimatePresence>
-                  {showLeftBar && (
+              {fullscreenActive && fullscreenLeftBarVisible && showLeftBar && (
+                <div style={{ position: 'fixed', left: 0, top: 0, bottom: 0, width: leftBarWidth, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'auto', overflow: 'hidden', display: 'flex', alignItems: 'stretch' }}>
                     <BatchFilesList
                       selectedBatchFiles={selectedBatchFiles}
                       filePath={filePath}
@@ -2479,6 +2553,78 @@ function App() {
                       onMergeFilesClick={concatBatch}
                       onBatchConvertToSupportedFormatClick={convertFormatBatch}
                       onDrop={handleBatchFilesDrop}
+                      folderPlaylistFiles={folderPlaylistFiles}
+                      onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
+                      addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
+                    />
+                </div>
+              )}
+
+              {fullscreenActive && fullscreenRightBarVisible && showRightBar && isFileOpened && filePath != null && (
+                <div style={{ position: 'fixed', right: 0, top: 0, bottom: 0, width: rightBarWidth, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'auto', overflow: 'hidden', display: 'flex', alignItems: 'stretch' }}>
+                    <SegmentList
+                      width={rightBarWidth}
+                      currentSegIndex={currentSegIndexSafe}
+                      cutSegments={cutSegments}
+                      inverseCutSegments={inverseCutSegments}
+                      getFrameCount={getFrameCount}
+                      formatTimecode={formatTimecode}
+                      onSegClick={setCurrentSegIndex}
+                      updateSegOrder={updateSegOrder}
+                      updateSegOrders={updateSegOrders}
+                      onLabelSegment={labelSegment}
+                      currentCutSeg={currentCutSeg}
+                      firstSegmentAtCursor={firstSegmentAtCursor}
+                      addSegment={addSegment}
+                      onDuplicateSegmentClick={duplicateSegment}
+                      removeSegment={removeSegment}
+                      onRemoveSelected={removeSelectedSegments}
+                      toggleSegmentsList={toggleSegmentsList}
+                      splitCurrentSegment={splitCurrentSegment}
+                      selectedSegments={segmentsOrInverse.selected}
+                      onSelectSingleSegment={selectOnlySegment}
+                      onToggleSegmentSelected={toggleSegmentSelected}
+                      onDeselectAllSegments={deselectAllSegments}
+                      onSelectAllSegments={selectAllSegments}
+                      onInvertSelectedSegments={invertSelectedSegments}
+                      onExtractSegmentsFramesAsImages={extractSegmentsFramesAsImages}
+                      onExtractSelectedSegmentsFramesAsImages={extractSelectedSegmentsFramesAsImages}
+                      jumpSegStart={jumpSegStart}
+                      jumpSegEnd={jumpSegEnd}
+                      onSelectSegmentsByLabel={selectSegmentsByLabel}
+                      onSelectSegmentsByExpr={selectSegmentsByExpr}
+                      onSelectAllMarkers={selectAllMarkers}
+                      onMutateSegmentsByExpr={mutateSegmentsByExpr}
+                      onLabelSelectedSegments={labelSelectedSegments}
+                      updateSegAtIndex={updateSegAtIndex}
+                      editingSegmentTags={editingSegmentTags}
+                      editingSegmentTagsSegmentIndex={editingSegmentTagsSegmentIndex}
+                      setEditingSegmentTags={setEditingSegmentTags}
+                      setEditingSegmentTagsSegmentIndex={setEditingSegmentTagsSegmentIndex}
+                      onEditSegmentTags={onEditSegmentTags}
+                      getSegEstimatedSize={getSegEstimatedSize}
+                    />
+                </div>
+              )}
+
+              <div style={{ flexGrow: 1, display: 'flex', overflowY: 'hidden' }}>
+                <AnimatePresence>
+                  {showLeftBar && !fullscreenActive && (
+                    <BatchFilesList
+                      selectedBatchFiles={selectedBatchFiles}
+                      filePath={filePath}
+                      width={leftBarWidth}
+                      batchFiles={batchFiles}
+                      setBatchFiles={setBatchFiles}
+                      onBatchFileSelect={onBatchFileSelect}
+                      batchListRemoveFile={batchListRemoveFile}
+                      closeBatch={closeBatch}
+                      onMergeFilesClick={concatBatch}
+                      onBatchConvertToSupportedFormatClick={convertFormatBatch}
+                      onDrop={handleBatchFilesDrop}
+                      folderPlaylistFiles={folderPlaylistFiles}
+                      onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
+                      addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
                     />
                   )}
                 </AnimatePresence>
@@ -2510,7 +2656,7 @@ function App() {
                       {renderSubtitles()}
                     </video>
 
-                    {filePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={filePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} ffmpegHwaccel={ffmpegHwaccel} />}
+                    {filePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={filePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} />}
                   </div>
 
                   {bigWaveformEnabled && <BigWaveform waveforms={waveforms} relevantTime={relevantTime} playing={playing} fileDurationNonZero={fileDurationNonZero} zoom={zoomUnrounded} seekRel={seekRel} darkMode={darkMode} />}
@@ -2556,7 +2702,7 @@ function App() {
                 </div>
 
                 <AnimatePresence>
-                  {showRightBar && isFileOpened && filePath != null && (
+                  {showRightBar && isFileOpened && filePath != null && !fullscreenActive && (
                     <SegmentList
                       width={rightBarWidth}
                       currentSegIndex={currentSegIndexSafe}
@@ -2603,7 +2749,7 @@ function App() {
                 </AnimatePresence>
               </div>
 
-              <div className="no-user-select" style={bottomStyle}>
+              <div className="no-user-select" style={{ ...bottomStyle, position: 'relative', zIndex: 10, opacity: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 1 : 0, transition: 'opacity 0.18s ease', pointerEvents: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 'auto' : 'none' }}>
                 <Timeline
                   shouldShowKeyframes={shouldShowKeyframes}
                   waveforms={waveforms}
@@ -2624,6 +2770,7 @@ function App() {
                   fileDurationNonZero={fileDurationNonZero}
                   cutSegments={cutSegments}
                   setCurrentSegIndex={setCurrentSegIndex}
+                  removeSegment={removeSegment}
                   currentSegIndexSafe={currentSegIndexSafe}
                   currentCutSeg={currentCutSeg}
                   inverseCutSegments={inverseCutSegments}
@@ -2697,7 +2844,7 @@ function App() {
 
               {/* Dialogs */}
 
-              <ExportConfirm areWeCutting={areWeCutting} segmentsOrInverse={segmentsOrInverse} segmentsToExport={segmentsToExport} willMerge={willMerge} visible={exportConfirmOpen} onClosePress={closeExportConfirm} onExportConfirm={onExportConfirm} renderOutFmt={renderOutFmt} outputDir={outputDir} numStreamsTotal={numStreamsTotal} numStreamsToCopy={numStreamsToCopy} onShowStreamsSelectorClick={handleShowStreamsSelectorClick} outFormat={fileFormat} cutFileTemplate={cutFileTemplateOrDefault} cutMergedFileTemplate={cutMergedFileTemplateOrDefault} generateCutFileNames={generateCutFileNames} generateCutMergedFileNames={generateCutMergedFileNames} currentSegIndexSafe={currentSegIndexSafe} mainCopiedThumbnailStreams={mainCopiedThumbnailStreams} needSmartCut={needSmartCut} isEncoding={isEncoding} encBitrate={encBitrate} setEncBitrate={setEncBitrate} toggleSettings={toggleSettings} outputPlaybackRate={outputPlaybackRate} lossyMode={lossyMode} neighbouringKeyFrames={neighbouringKeyFrames} findNearestKeyFrameTime={findNearestKeyFrameTime} />
+              <ExportConfirm areWeCutting={areWeCutting} segmentsOrInverse={segmentsOrInverse} segmentsToExport={segmentsToExport} willMerge={willMerge} visible={exportConfirmOpen} onClosePress={closeExportConfirm} onExportConfirm={onExportConfirm} renderOutFmt={renderOutFmt} outputDir={outputDir} numStreamsTotal={numStreamsTotal} numStreamsToCopy={numStreamsToCopy} onShowStreamsSelectorClick={handleShowStreamsSelectorClick} outFormat={fileFormat} cutFileTemplate={cutFileTemplateOrDefault} cutMergedFileTemplate={cutMergedFileTemplateOrDefault} generateCutFileNames={generateCutFileNames} generateCutMergedFileNames={generateCutMergedFileNames} currentSegIndexSafe={currentSegIndexSafe} mainCopiedThumbnailStreams={mainCopiedThumbnailStreams} needSmartCut={needSmartCut} isEncoding={isEncoding} encBitrate={encBitrate} setEncBitrate={setEncBitrate} toggleSettings={toggleSettings} outputPlaybackRate={outputPlaybackRate} lossyMode={lossyMode} />
 
               <Dialog.Root open={streamsSelectorShown} onOpenChange={setStreamsSelectorShown}>
                 <Dialog.Portal>
@@ -2756,6 +2903,7 @@ function App() {
                       onKeyboardShortcutsDialogRequested={toggleKeyboardShortcuts}
                       askForCleanupChoices={askForCleanupChoices}
                       toggleStoreProjectInWorkingDir={toggleStoreProjectInWorkingDir}
+                      clearOutDir={clearOutDir}
                       showAdvancedSettings={showAdvancedSettings}
                       setShowAdvancedSettings={setShowAdvancedSettings}
                     />

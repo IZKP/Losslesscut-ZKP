@@ -1,4 +1,4 @@
-export const homepageUrl = 'https://losslesscut.app/';
+export const homepageUrl = 'https://mifi.no/losslesscut/';
 export const githubUrl = 'https://github.com/mifi/lossless-cut/';
 export const getReleaseUrl = (version: string) => `https://github.com/mifi/lossless-cut/releases/tag/v${version}`;
 export const compareReleasesUrl = (fromVersion: string, toVersion: string) => `https://github.com/mifi/lossless-cut/compare/v${fromVersion}...v${toVersion}`;
@@ -14,5 +14,4 @@ export const troubleshootingUrl = 'https://mifi.no/losslesscut/troubleshooting';
 export const exportedFileNameTemplateHelpUrl = 'https://mifi.no/losslesscut/file-name-template';
 export const selectSegmentByExpressionHelpUrl = 'https://mifi.no/losslesscut/select-segments-by-expression';
 export const editSegmentByExpressionHelpUrl = 'https://mifi.no/losslesscut/edit-segments-by-expression';
-export const changeEnabledStreamsExpressionHelpUrl = 'https://mifi.no/losslesscut/select-tracks-by-expression';
 export const supportEmail = 'losslesscut@mifi.no';

@@ -96,11 +96,10 @@ const defaultKeyBindings: KeyBinding[] = [
 ];
 
 const defaults: Config = {
-  version: 2,
+  version: 1,
   lastAppVersion: app.getVersion(),
   captureFormat: 'jpeg',
-  enableCustomOutDir: false,
-  recentCustomOutDirs: [],
+  customOutDir: undefined,
   keyframeCut: true,
   autoMerge: false,
   autoDeleteMergedSegments: true,
@@ -171,7 +170,6 @@ const defaults: Config = {
   thumbnailsEnabled: false,
   keyframesEnabled: true,
   reducedMotion: 'user',
-  ffmpegHwaccel: 'none',
 };
 
 const configFileName = 'config.json'; // note: this is also hard-coded inside electron-store
@@ -263,25 +261,16 @@ export async function init({ customConfigDir }: { customConfigDir: string | unde
     set('cleanupChoices', { ...cleanupChoices, closeFile: true });
   }
 
-  const customOutDir = store.get('customOutDir'); // todo remove after a while
-  if (customOutDir != null) {
-    logger.info('Migrating customOutDir to recentCustomOutDirs');
-    store.delete('customOutDir');
-    set('recentCustomOutDirs', [customOutDir]);
-    set('enableCustomOutDir', customOutDir != null);
-  }
+  const configVersion: number = store.get('version');
 
-  // const configVersion: number = store.get('version');
-
-  const keyBindings = (store.get('keyBindings') as KeyBinding[]).map(({ keys, action }) => ({ keysStr: keys, keys: keys.split('+'), action }));
-
-  // assume that if there is one binding with ctrl, then it's the old format where keys were stored as strings like "Ctrl+Shift+S". We want to migrate to the new format where keys are stored as "ControlLeft+ShiftLeft+KeyS"
   // todo remove after a while
-  if (keyBindings.some(({ keys }) => keys.some((k) => k.toLowerCase() === 'ctrl'))) {
+  if (configVersion === 1) {
     await tryBackupConfigFile(1, app.getVersion());
 
-    const newBindings = keyBindings.map(({ keys: keysOrig, keysStr, action }) => {
+    const keyBindings: KeyBinding[] = store.get('keyBindings');
+    const newBindings = keyBindings.map(({ keys: keysStr, action }) => {
       try {
+        const keysOrig = keysStr.split('+');
         assert(keysOrig.length > 0 && keysOrig.every((k) => k.length > 0), 'Invalid keys');
 
         const map: Record<string, string> = {
