@@ -36,3 +36,12 @@ export function adjustRate(playbackRate: number, direction: number, multiplier?:
 }
 
 export default adjustRate;
+
+
+/**
+ * Adjusts playback rate linearly by a user-configurable step.
+ * Used for the small speed hotkeys when the user wants precise increments.
+ */
+export function adjustRateLinear(playbackRate: number, direction: number, step = 0.02) {
+  return clamp(playbackRate + (direction * step), 0.1, 16);
+}

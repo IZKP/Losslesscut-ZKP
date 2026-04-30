@@ -81,7 +81,7 @@ import {
   readFileStats,
 } from './util';
 import getSwal, { errorToast, showPlaybackFailedMessage } from './swal';
-import { adjustRate } from './util/rate-calculator';
+import { adjustRate, adjustRateLinear } from './util/rate-calculator';
 import { askExtractFramesAsImages } from './dialogs/extractFrames';
 import type { CleanupChoicesType } from './dialogs';
 import { askForOutDir, askForImportChapters, askForFileOpenAction, showDiskFull, showExportFailedDialog, showConcatFailedDialog, openYouTubeChaptersDialog, showRefuseToOverwrite, showOpenDialog, showMuxNotSupported, promptDownloadMediaUrl, showOutputNotWritable, deleteFiles, mustDisallowVob, toastError } from './dialogs';
@@ -117,7 +117,7 @@ import WhatsNew from './components/WhatsNew';
 import mainApi from './mainApi.js';
 
 const electron = window.require('electron');
-const { lstat } = window.require('fs/promises');
+const { lstat, readdir } = window.require('fs/promises');
 const { parse: parsePath, join: pathJoin, basename, dirname } = window.require('path');
 
 const { hasDisabledNetworking, pathToFileURL, lossyMode } = window.require('@electron/remote').require('./index.js');
@@ -126,6 +126,13 @@ const { hasDisabledNetworking, pathToFileURL, lossyMode } = window.require('@ele
 const hevcPlaybackSupportedPromise = doesPlayerSupportHevcPlayback();
 // eslint-disable-next-line unicorn/prefer-top-level-await
 hevcPlaybackSupportedPromise.catch((err) => console.error(err));
+
+const rememberedDetectedFpsStorageKey = 'llcRememberedDetectedFps';
+
+function getRememberedDetectedFps() {
+  const value = Number(window.localStorage.getItem(rememberedDetectedFpsStorageKey));
+  return Number.isFinite(value) && value > 0 ? value : 60;
+}
 
 function App() {
   const { t } = useTranslation();
@@ -140,7 +147,13 @@ function App() {
   const [externalFilesMeta, setExternalFilesMeta] = useState<FilesMeta>({});
   const [customTagsByFile, setCustomTagsByFile] = useState<CustomTagsByFile>({});
   const [paramsByStreamId, setParamsByStreamId] = useState<ParamsByStreamId>(new Map());
-  const [detectedFps, setDetectedFps] = useState<number>();
+  const [detectedFps, setDetectedFpsState] = useState<number>(() => getRememberedDetectedFps());
+  const setDetectedFps = useCallback((fps: number | undefined) => {
+    if (fps != null && Number.isFinite(fps) && fps > 0) {
+      window.localStorage.setItem(rememberedDetectedFpsStorageKey, String(fps));
+    }
+    setDetectedFpsState(fps);
+  }, []);
   const [mainFileMeta, setMainFileMeta] = useState<{ ffprobeMeta: FileFfprobeMeta, stats: FileStats }>();
   const [streamsSelectorShown, setStreamsSelectorShown] = useState(false);
   const [concatDialogOpen, setConcatDialogOpen] = useState(false);
@@ -195,6 +208,13 @@ function App() {
 
   const { working, setWorking, workingRef, abortWorking } = useLoading();
   const { videoRef, videoContainerRef, playbackRate, setPlaybackRate, outputPlaybackRate, setOutputPlaybackRate, commandedTime, seekAbs, playingRef, getRelevantTime, setPlaying, onSeeked, relevantTime, onStartPlaying, setCommandedTime, setOutputPlaybackRateState, commandedTimeRef, onStopPlaying, onVideoAbort, playerTime, setPlayerTime, playbackMode, setPlaybackMode, playbackModeRef, playing, play, pause, seekRel } = useVideo({ filePath });
+
+  useEffect(() => {
+    if (Number.isFinite(playbackRate) && playbackRate > 0) {
+      window.localStorage.setItem('llcRememberedPlaybackRate', String(playbackRate));
+    }
+  }, [playbackRate]);
+
   const [fullscreenUiVisible, setFullscreenUiVisible] = useState(true);
   const [fullscreenActive, setFullscreenActive] = useState(false);
   const [fullscreenLeftBarVisible, setFullscreenLeftBarVisible] = useState(false);
@@ -202,6 +222,7 @@ function App() {
   const [fullscreenBottomHover, setFullscreenBottomHover] = useState(false);
   const fullscreenUiHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const fullscreenCursorHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const autoPlayNextFileRef = useRef(false);
 
   const showFullscreenUiTemporarily = useCallback(() => {
     setFullscreenUiVisible(true);
@@ -215,6 +236,7 @@ function App() {
     const onMove = (event: MouseEvent) => {
       if (screenfull.isEnabled && screenfull.isFullscreen) {
         const nearBottom = event.clientY >= window.innerHeight - 170;
+        const nearTop = event.clientY <= 95;
         const nearLeft = event.clientX <= leftBarWidth + 30;
         const nearRight = event.clientX >= window.innerWidth - rightBarWidth - 30;
 
@@ -222,7 +244,7 @@ function App() {
         setFullscreenRightBarVisible(nearRight);
         setFullscreenBottomHover(nearBottom);
 
-        if (nearBottom) showFullscreenUiTemporarily();
+        if (nearBottom || nearTop) showFullscreenUiTemporarily();
 
         document.body.style.cursor = 'default';
         if (fullscreenCursorHideTimerRef.current != null) clearTimeout(fullscreenCursorHideTimerRef.current);
@@ -289,11 +311,11 @@ function App() {
     (async () => {
       try {
         const dir = dirname(filePath);
-        const files = await readDirRecursively(dir);
-        const videoFiles = files
-          .filter((path) => /\.(mp4|m4v|mov|mkv|webm|avi|wmv|flv|ts|mts|m2ts|mpg|mpeg|3gp|ogv)$/i.test(path))
-          .sort((a, b) => basename(a).localeCompare(basename(b), 'en-US', { numeric: true }))
-          .map((path) => ({ path, name: basename(path) }));
+        const entries = await readdir(dir, { withFileTypes: true });
+        const videoFiles = entries
+          .filter((entry) => entry.isFile() && /\.(mp4|m4v|mov|mkv|webm|avi|wmv|flv|ts|mts|m2ts|mpg|mpeg|3gp|ogv)$/i.test(entry.name))
+          .sort((a, b) => a.name.localeCompare(b.name, 'en-US', { numeric: true }))
+          .map((entry) => ({ path: pathJoin(dir, entry.name), name: entry.name }));
 
         if (!cancelled) setFolderPlaylistFiles(videoFiles);
       } catch (err) {
@@ -738,7 +760,7 @@ function App() {
     setExternalFilesMeta({});
     setCustomTagsByFile({});
     setParamsByStreamId(new Map());
-    setDetectedFps(undefined);
+    setDetectedFps(getRememberedDetectedFps());
     setMainFileMeta(undefined);
     setCopyStreamIdsByFile({});
     setStreamsSelectorShown(false);
@@ -1404,7 +1426,10 @@ function App() {
     if (!playingRef.current) {
       video!.play();
     } else {
-      const newRate = adjustRate(video!.playbackRate, dir, rateMultiplier);
+      const customSmallStep = Number(window.localStorage.getItem('llcPlaybackRateSmallStep') ?? 0.02);
+      const newRate = rateMultiplier == null
+        ? adjustRateLinear(video!.playbackRate, dir, Number.isFinite(customSmallStep) && customSmallStep > 0 ? customSmallStep : 0.02)
+        : adjustRate(video!.playbackRate, dir, rateMultiplier);
       setPlaybackRate(newRate);
     }
   }, [playingRef, setPlaybackRate, videoRef]);
@@ -1550,7 +1575,10 @@ function App() {
       }
 
       if (timecode) setStartTimeOffset(timecode);
-      setDetectedFps(getFps());
+      // Keep FPS at the user's remembered value instead of auto-switching to
+      // metadata-detected FPS values like 75/120 when opening a new file.
+      getFps(); // still evaluate stream FPS for side effects/validation if this changes later
+      setDetectedFps(getRememberedDetectedFps());
       setMainFileMeta({ ffprobeMeta, stats: { size: fileStats.size, atime: fileStats.atimeMs, mtime: fileStats.mtimeMs, ctime: fileStats.ctimeMs, birthtime: fileStats.birthtimeMs } });
       setCopyStreamIdsForPath(fp, () => copyStreamIdsForPathNew);
       setDetectedFileFormat(fileFormatNew);
@@ -1674,9 +1702,9 @@ function App() {
   }, [batchOpenSingleFile, selectedBatchFiles]);
 
   const onBatchFileSelect = useCallback((path: string) => {
-    if (selectedBatchFiles.includes(path)) batchOpenSingleFile(path);
-    else setSelectedBatchFiles([path]);
-  }, [batchOpenSingleFile, selectedBatchFiles]);
+    setSelectedBatchFiles([path]);
+    batchOpenSingleFile(path);
+  }, [batchOpenSingleFile]);
 
   const onFolderPlaylistFileSelect = useCallback((path: string) => {
     batchOpenSingleFile(path);
@@ -1689,6 +1717,30 @@ function App() {
     });
     setSelectedBatchFiles([path]);
   }, []);
+
+  const handleVideoLoadedMetadata = useCallback(() => {
+    if (!videoRef.current) return;
+
+    videoRef.current.playbackRate = playbackRate;
+
+    if (autoPlayNextFileRef.current) {
+      autoPlayNextFileRef.current = false;
+      videoRef.current.play().catch(console.error);
+    }
+  }, [playbackRate, videoRef]);
+
+  const handleVideoEnded = useCallback(async () => {
+    if (!filePath || folderPlaylistFiles.length < 2) return;
+
+    const currentIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === filePath);
+    if (currentIndex === -1) return;
+
+    const nextFile = folderPlaylistFiles[currentIndex + 1];
+    if (nextFile == null) return;
+
+    autoPlayNextFileRef.current = true;
+    await batchOpenSingleFile(nextFile.path);
+  }, [batchOpenSingleFile, filePath, folderPlaylistFiles]);
 
   const goToTimecode = useCallback(async () => {
     if (!filePath) return;
@@ -2520,7 +2572,7 @@ function App() {
         <SegColorsContext.Provider value={segColorsContext}>
           <UserSettingsContext.Provider value={userSettingsContext}>
             <div className={rootClass} style={rootStyle} id="app-root">
-              <div style={{ opacity: fullscreenActive ? 0 : 1, transition: 'opacity 0.2s ease', pointerEvents: fullscreenActive ? 'none' : 'auto' }}>
+              <div style={{ display: fullscreenActive ? 'none' : undefined, opacity: fullscreenActive ? 0 : 1, transition: 'opacity 0.2s ease', pointerEvents: fullscreenActive ? 'none' : 'auto' }}>
                 <TopMenu
                   filePath={filePath}
                 fileFormat={fileFormat}
@@ -2540,9 +2592,10 @@ function App() {
               </div>
 
               {fullscreenActive && fullscreenLeftBarVisible && showLeftBar && (
-                <div style={{ position: 'fixed', left: 0, top: 0, bottom: 0, width: leftBarWidth, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'auto', overflow: 'hidden', display: 'flex', alignItems: 'stretch' }}>
+                <div style={{ position: 'fixed', left: 0, top: 8, bottom: 8, width: leftBarWidth + 120, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'none', overflow: 'visible', display: 'flex', alignItems: 'stretch' }}>
                     <BatchFilesList
                       selectedBatchFiles={selectedBatchFiles}
+                      setSelectedBatchFiles={setSelectedBatchFiles}
                       filePath={filePath}
                       width={leftBarWidth}
                       batchFiles={batchFiles}
@@ -2561,7 +2614,7 @@ function App() {
               )}
 
               {fullscreenActive && fullscreenRightBarVisible && showRightBar && isFileOpened && filePath != null && (
-                <div style={{ position: 'fixed', right: 0, top: 0, bottom: 0, width: rightBarWidth, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'auto', overflow: 'hidden', display: 'flex', alignItems: 'stretch' }}>
+                <div style={{ position: 'fixed', right: 0, top: 8, bottom: 8, width: rightBarWidth, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'auto', overflow: 'hidden', display: 'flex', alignItems: 'stretch' }}>
                     <SegmentList
                       width={rightBarWidth}
                       currentSegIndex={currentSegIndexSafe}
@@ -2612,6 +2665,7 @@ function App() {
                   {showLeftBar && !fullscreenActive && (
                     <BatchFilesList
                       selectedBatchFiles={selectedBatchFiles}
+                      setSelectedBatchFiles={setSelectedBatchFiles}
                       filePath={filePath}
                       width={leftBarWidth}
                       batchFiles={batchFiles}
@@ -2640,12 +2694,17 @@ function App() {
                       tabIndex={-1}
                       muted={playbackVolume === 0 || compatPlayerEnabled}
                       ref={videoRef}
-                      style={videoStyle}
+                      style={{
+                        ...videoStyle,
+                        ...(fullscreenActive ? { width: '100%', height: '100%', maxWidth: 'none', maxHeight: 'none' } : {}),
+                      }}
                       src={fileUri}
                       onPlay={onStartPlaying}
                       onPause={onStopPlaying}
                       onAbort={onVideoAbort}
                       onDurationChange={onDurationChange}
+                      onLoadedMetadata={handleVideoLoadedMetadata}
+                      onEnded={handleVideoEnded}
                       onTimeUpdate={onTimeUpdate}
                       onError={onVideoError}
                       onClick={onVideoClick}
@@ -2658,6 +2717,38 @@ function App() {
 
                     {filePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={filePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} />}
                   </div>
+
+                  {fullscreenActive && filePath != null && (
+                    <div
+                      className="no-user-select"
+                      style={{
+                        position: 'fixed',
+                        top: 12,
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        maxWidth: 'min(72vw, 900px)',
+                        padding: '.45em .85em',
+                        borderRadius: '.6em',
+                        background: 'var(--black-a8)',
+                        color: 'var(--gray-12)',
+                        border: '1px solid var(--gray-7)',
+                        boxShadow: '0 .25em 1.2em rgba(0,0,0,.45)',
+                        backdropFilter: 'blur(7px)',
+                        fontSize: 14,
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        zIndex: 30,
+                        opacity: fullscreenUiVisible ? 1 : 0,
+                        transition: 'opacity 0.18s ease',
+                        pointerEvents: 'none',
+                      }}
+                      title={filePath}
+                    >
+                      {basename(filePath)}
+                    </div>
+                  )}
 
                   {bigWaveformEnabled && <BigWaveform waveforms={waveforms} relevantTime={relevantTime} playing={playing} fileDurationNonZero={fileDurationNonZero} zoom={zoomUnrounded} seekRel={seekRel} darkMode={darkMode} />}
 
@@ -2749,7 +2840,17 @@ function App() {
                 </AnimatePresence>
               </div>
 
-              <div className="no-user-select" style={{ ...bottomStyle, position: 'relative', zIndex: 10, opacity: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 1 : 0, transition: 'opacity 0.18s ease', pointerEvents: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 'auto' : 'none' }}>
+              <div className="no-user-select" style={{
+                ...bottomStyle,
+                position: fullscreenActive ? 'fixed' : 'relative',
+                left: fullscreenActive ? 0 : undefined,
+                right: fullscreenActive ? 0 : undefined,
+                bottom: fullscreenActive ? 0 : undefined,
+                zIndex: 20,
+                opacity: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 1 : 0,
+                transition: 'opacity 0.18s ease',
+                pointerEvents: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 'auto' : 'none',
+              }}>
                 <Timeline
                   shouldShowKeyframes={shouldShowKeyframes}
                   waveforms={waveforms}
@@ -2771,6 +2872,16 @@ function App() {
                   cutSegments={cutSegments}
                   setCurrentSegIndex={setCurrentSegIndex}
                   removeSegment={removeSegment}
+                  removeSelectedSegments={removeSelectedSegments}
+                  clearSegments={clearSegments}
+                  selectOnlySegment={selectOnlySegment}
+                  addSegment={addSegment}
+                  splitCurrentSegment={splitCurrentSegment}
+                  labelSegment={labelSegment}
+                  updateSegAtIndex={updateSegAtIndex}
+                  duplicateSegment={duplicateSegment}
+                  jumpSegStart={jumpSegStart}
+                  jumpSegEnd={jumpSegEnd}
                   currentSegIndexSafe={currentSegIndexSafe}
                   currentCutSeg={currentCutSeg}
                   inverseCutSegments={inverseCutSegments}
@@ -2835,6 +2946,7 @@ function App() {
                   formatTimecode={formatTimecode}
                   parseTimecode={parseTimecode}
                   playbackRate={playbackRate}
+                  setPlaybackRate={setPlaybackRate}
                   currentFrame={currentFrame}
                   playbackMode={playbackMode}
                 />

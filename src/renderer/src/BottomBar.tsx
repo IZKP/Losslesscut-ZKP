@@ -259,7 +259,7 @@ function BottomBar({
   darkMode,
   toggleShowThumbnails, toggleWaveformMode, waveformMode, showThumbnails,
   outputPlaybackRate, setOutputPlaybackRate,
-  formatTimecode, parseTimecode, playbackRate,
+  formatTimecode, parseTimecode, playbackRate, setPlaybackRate,
   currentFrame, playbackMode,
 }: {
   zoom: number,
@@ -308,6 +308,7 @@ function BottomBar({
   formatTimecode: FormatTimecode,
   parseTimecode: ParseTimecode,
   playbackRate: number,
+  setPlaybackRate: (v: number) => void,
   currentFrame: Frame | undefined,
   playbackMode: PlaybackMode | undefined,
 }) {
@@ -374,6 +375,46 @@ function BottomBar({
   useEffect(() => {
     playbackRateRef.current?.animate([{ transform: 'scale(1.7)', color: 'var(--gray-12)' }, {}], { duration: 200 });
   }, [playbackRate]);
+
+  const [speedMenuPos, setSpeedMenuPos] = useState<{ x: number, y: number }>();
+  const [smallPlaybackRateStep, setSmallPlaybackRateStepState] = useState(() => Number(window.localStorage.getItem('llcPlaybackRateSmallStep') ?? 0.20));
+
+  const setSmallPlaybackRateStep = useCallback((step: number) => {
+    const safeStep = Math.max(0.01, Math.min(step, 1));
+    window.localStorage.setItem('llcPlaybackRateSmallStep', String(safeStep));
+    setSmallPlaybackRateStepState(safeStep);
+    getSwal().toast.fire({ title: t('Small speed step set to {{step}}x', { step: safeStep.toFixed(2) }) });
+  }, [t]);
+
+  const openSpeedMenu = useCallback((x: number, y: number) => setSpeedMenuPos({ x, y }), []);
+  const closeSpeedMenu = useCallback(() => setSpeedMenuPos(undefined), []);
+
+  useEffect(() => {
+    if (speedMenuPos == null) return undefined;
+    const close = () => closeSpeedMenu();
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', close);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', close);
+      window.removeEventListener('resize', close);
+    };
+  }, [closeSpeedMenu, speedMenuPos]);
+
+  const promptSmallPlaybackRateStep = useCallback(async () => {
+    closeSpeedMenu();
+    const { value } = await getSwal().Swal.fire({
+      title: t('Small speed step'),
+      text: t('Set how much the small speed hotkeys change playback speed each press. 0.20 means 1.00x → 1.20x → 1.40x.'),
+      input: 'number',
+      inputValue: smallPlaybackRateStep.toFixed(2),
+      inputAttributes: { min: '0.01', max: '1', step: '0.01' },
+      showCancelButton: true,
+    });
+    const parsed = Number(value);
+    if (Number.isFinite(parsed) && parsed > 0) setSmallPlaybackRateStep(parsed);
+  }, [closeSpeedMenu, setSmallPlaybackRateStep, smallPlaybackRateStep, t]);
 
   function renderJumpCutpointButton(direction: number) {
     const newIndex = currentSegIndexSafe + direction;
@@ -555,7 +596,23 @@ function BottomBar({
               ))}
             </Select>
 
-            <div ref={playbackRateRef} title={t('Playback rate')} style={{ color: 'var(--gray-11)', fontSize: '.7em' }}>{playbackRate.toFixed(1)}</div>
+            <div
+              ref={playbackRateRef}
+              role="button"
+              title={t('Playback rate. Right-click for speed options')}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openSpeedMenu(e.clientX, e.clientY);
+              }}
+              onClick={() => {
+                const rect = playbackRateRef.current?.getBoundingClientRect();
+                openSpeedMenu(rect?.left ?? 0, rect?.bottom ?? 0);
+              }}
+              style={{ color: 'var(--gray-11)', fontSize: '.7em', padding: '.15em .25em', borderRadius: '.3em', cursor: 'pointer' }}
+            >
+              {playbackRate.toFixed(2)}x
+            </div>
 
             <div>
               <IoMdSpeedometer title={t('Change FPS')} style={{ fontSize: '1.3em', verticalAlign: 'middle' }} role="button" onClick={handleChangePlaybackRateClick} />
@@ -613,6 +670,67 @@ function BottomBar({
           <ExportButton segmentsToExport={segmentsToExport} areWeCutting={areWeCutting} onClick={withBlur(onExportPress)} />
         )}
       </div>
+
+      {speedMenuPos != null && (
+        <div
+          style={{
+            position: 'fixed',
+            left: Math.max(8, Math.min(speedMenuPos.x, window.innerWidth - 230)),
+            // Keep the speed menu raised above the bottom controls so lower items like 0.25x stay visible.
+            top: Math.max(8, Math.min(speedMenuPos.y - 260, window.innerHeight - 430)),
+            zIndex: 10000,
+            minWidth: 210,
+            maxHeight: 'calc(100vh - 16px)',
+            overflowY: 'auto',
+            padding: '.35em',
+            borderRadius: '.45em',
+            border: '1px solid var(--gray-7)',
+            background: 'var(--gray-3)',
+            color: 'var(--gray-12)',
+            boxShadow: '0 .35em 1.2em rgba(0,0,0,.45)',
+            fontSize: 13,
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div style={{ opacity: 0.75, padding: '.35em .45em', fontSize: 11 }}>{t('Playback speed')}</div>
+          {[0.25, 0.5, 1, 1.25, 1.5, 2, 4].map((rate) => (
+            <div
+              key={rate}
+              role="button"
+              tabIndex={-1}
+              style={{ padding: '.4em .5em', cursor: 'pointer', borderRadius: '.3em', background: Math.abs(playbackRate - rate) < 0.001 ? 'var(--gray-6)' : undefined }}
+              onClick={() => {
+                setPlaybackRate(rate);
+                closeSpeedMenu();
+              }}
+            >
+              {rate.toFixed(rate % 1 === 0 ? 0 : 2)}x
+            </div>
+          ))}
+          <div style={{ height: 1, background: 'var(--gray-7)', margin: '.25em .35em' }} />
+          <div style={{ opacity: 0.75, padding: '.35em .45em', fontSize: 11 }}>
+            {t('Small hotkey step')}: {smallPlaybackRateStep.toFixed(2)}x
+          </div>
+          {[0.05, 0.1, 0.2, 0.25, 0.5].map((step) => (
+            <div
+              key={step}
+              role="button"
+              tabIndex={-1}
+              style={{ padding: '.4em .5em', cursor: 'pointer', borderRadius: '.3em', background: Math.abs(smallPlaybackRateStep - step) < 0.001 ? 'var(--gray-6)' : undefined }}
+              onClick={() => {
+                setSmallPlaybackRateStep(step);
+                closeSpeedMenu();
+              }}
+            >
+              ±{step.toFixed(2)}x per press
+            </div>
+          ))}
+          <div role="button" tabIndex={-1} style={{ padding: '.4em .5em', cursor: 'pointer', borderRadius: '.3em' }} onClick={promptSmallPlaybackRateStep}>
+            {t('Custom step')}...
+          </div>
+        </div>
+      )}
     </>
   );
 }
