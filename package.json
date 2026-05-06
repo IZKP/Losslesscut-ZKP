@@ -157,6 +157,7 @@
     "morgan": "^1.10.1",
     "semver": "^7.7.3",
     "string-to-stream": "^3.0.1",
+    "tesseract.js": "^7.0.0",
     "winston": "^3.19.0",
     "yargs-parser": "^22.0.0",
     "zod": "^4.3.5"

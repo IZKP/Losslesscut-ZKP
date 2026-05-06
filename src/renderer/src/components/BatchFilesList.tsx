@@ -86,7 +86,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   batchFiles: BatchFileType[],
   setBatchFiles: (f: BatchFileType[]) => void,
   onBatchFileSelect: (f: string) => void,
-  batchListRemoveFile: (path: string | undefined) => void,
+  batchListRemoveFile: (path: string | undefined, removeSelected?: boolean) => void,
   closeBatch: () => void,
   onMergeFilesClick: () => void,
   onBatchConvertToSupportedFormatClick: () => void,
@@ -396,6 +396,10 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
 
   const draggingFile = useMemo(() => sortableList.find((s) => s.id === draggingId), [sortableList, draggingId]);
 
+  const handleBatchFileDelete = useCallback((path: string, fromContextMenu?: boolean) => {
+    batchListRemoveFile(path, fromContextMenu === true && selectedBatchFiles.includes(path));
+  }, [batchListRemoveFile, selectedBatchFiles]);
+
   return (
     <motion.div
       className="no-user-select"
@@ -515,7 +519,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
                 )}
                 {sortableList.map(({ batchFile: { path, name } }, index) => (
                   <div key={path} data-batch-row="true" data-path={path} onClickCapture={handleBatchFileClickCapture}>
-                    <BatchFile index={index} path={path} name={name} isSelected={selectedBatchFiles.includes(path)} isOpen={filePath === path} onSelect={onBatchFileSelect} onDelete={batchListRemoveFile} />
+                    <BatchFile index={index} path={path} name={name} isSelected={selectedBatchFiles.includes(path)} isOpen={filePath === path} onSelect={onBatchFileSelect} onDelete={handleBatchFileDelete} />
                   </div>
                 ))}
               </div>

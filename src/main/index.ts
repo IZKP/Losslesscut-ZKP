@@ -339,6 +339,10 @@ async function init() {
     logger.info('CLI arguments', argv);
     // Only if no files to open already (open-file might have already added some files)
     if (filesToOpen.length === 0) filesToOpen = argv._.map(String);
+    if (filesToOpen.length === 0) {
+      const lastOpenedMediaFilePath = configStore.get('lastOpenedMediaFilePath');
+      if (lastOpenedMediaFilePath != null && await pathExists(lastOpenedMediaFilePath)) filesToOpen = [lastOpenedMediaFilePath];
+    }
     const { settingsJson } = argv;
 
     ({ disableNetworking } = argv);

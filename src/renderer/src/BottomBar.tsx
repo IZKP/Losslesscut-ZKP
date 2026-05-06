@@ -210,16 +210,18 @@ const CutTimeInput = memo(({ disabled, darkMode, cutTime, setCutTime, startTimeO
     borderRadius: 5,
     backgroundColor: 'var(--gray-5)',
     transition: darkModeTransition,
-    fontSize: 13,
+    fontSize: 12,
     textAlign: 'center',
-    padding: '1px 3px',
+    padding: '0 3px',
     marginTop: 0,
     marginBottom: 0,
     marginLeft: isStart ? 0 : 5,
     marginRight: isStart ? 5 : 0,
     boxSizing: 'border-box',
     fontFamily: 'inherit',
-    width: 90,
+    width: 84,
+    height: 19,
+    lineHeight: '17px',
     outline: 'none',
     color: error ? dangerColor : (isCutTimeManualSet() ? 'var(--gray-12)' : 'var(--gray-11)'),
   }), [border, error, isCutTimeManualSet, isStart]);
@@ -261,6 +263,8 @@ function BottomBar({
   outputPlaybackRate, setOutputPlaybackRate,
   formatTimecode, parseTimecode, playbackRate, setPlaybackRate,
   currentFrame, playbackMode,
+  onFindCodDeaths, codDeathMarkersCount, codFinalKillcamMarkersCount, codDeathMarkersVisible, codDeathMarkerRemoveMode, codDeathScanRunning, codDeathScanQueueCount,
+  onToggleCodDeathMarkersVisible, onToggleCodDeathMarkerRemoveMode, onClearCodDeathMarkers,
 }: {
   zoom: number,
   setZoom: (fn: (z: number) => number) => void,
@@ -311,6 +315,16 @@ function BottomBar({
   setPlaybackRate: (v: number) => void,
   currentFrame: Frame | undefined,
   playbackMode: PlaybackMode | undefined,
+  onFindCodDeaths: () => void,
+  codDeathMarkersCount: number,
+  codFinalKillcamMarkersCount: number,
+  codDeathMarkersVisible: boolean,
+  codDeathMarkerRemoveMode: boolean,
+  codDeathScanRunning: boolean,
+  codDeathScanQueueCount: number,
+  onToggleCodDeathMarkersVisible: () => void,
+  onToggleCodDeathMarkerRemoveMode: () => void,
+  onClearCodDeathMarkers: () => void,
 }) {
   const { t } = useTranslation();
   const { getSegColor } = useSegColors();
@@ -321,8 +335,8 @@ function BottomBar({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: '2.3em',
-    height: '2.3em',
+    width: '2.05em',
+    height: '2.05em',
     borderRadius: '50%',
     boxSizing: 'border-box',
   }), [playing]);
@@ -359,6 +373,77 @@ function BottomBar({
   }), [currentFrame]);
 
   const { invertCutSegments, setInvertCutSegments, simpleMode, toggleSimpleMode, exportConfirmEnabled } = useUserSettings();
+
+  const codAssistButtonStyle = useMemo<CSSProperties>(() => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '.35em',
+    height: '1.6em',
+    padding: '0 .7em',
+    borderRadius: 5,
+    border: '1px solid var(--gray-7)',
+    background: codDeathScanRunning ? 'var(--gray-6)' : 'var(--gray-4)',
+    color: 'var(--gray-12)',
+    font: 'inherit',
+    fontSize: '.76em',
+    cursor: 'pointer',
+    opacity: 1,
+    lineHeight: 1,
+  }), [codDeathScanRunning]);
+
+  const codAssistMarkersCount = codDeathMarkersCount + codFinalKillcamMarkersCount;
+
+  const codAssistControls = !simpleMode && isFileOpened && hasVideo ? (
+    <div style={{ position: 'relative', zIndex: 2, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '.3em', height: '1.6em', marginTop: '.2em', marginBottom: '-.88em' }}>
+      <button
+        type="button"
+        style={codAssistButtonStyle}
+        title={codDeathScanRunning ? t('COD Assist: queue this video for scanning') : t('COD Assist: find likely deaths and final killcams')}
+        onClick={onFindCodDeaths}
+      >
+        <span>{codDeathScanRunning ? t('Queue COD') : t('COD Assist')}</span>
+        {codAssistMarkersCount > 0 && (
+          <span style={{
+            fontSize: '.82em',
+            color: 'var(--gray-11)',
+          }}
+          >
+            {t('Deaths')}: {codDeathMarkersCount} / {t('Final')}: {codFinalKillcamMarkersCount}
+          </span>
+        )}
+        {codDeathScanQueueCount > 0 && (
+          <span style={{ fontSize: '.82em', color: 'var(--gray-11)' }}>
+            {t('Queue')}: {codDeathScanQueueCount}
+          </span>
+        )}
+      </button>
+
+      {codAssistMarkersCount > 0 && (
+        <>
+          <button type="button" style={codAssistButtonStyle} title={t('Toggle COD Assist death markers')} onClick={onToggleCodDeathMarkersVisible}>
+            {codDeathMarkersVisible ? t('Hide Deaths') : t('Show Deaths')}
+          </button>
+
+          <button
+            type="button"
+            style={{
+              ...codAssistButtonStyle,
+              border: codDeathMarkerRemoveMode ? '1px solid var(--red-9)' : '1px solid var(--gray-7)',
+              color: codDeathMarkerRemoveMode ? 'var(--red-11)' : codAssistButtonStyle.color,
+            }}
+            title={t('Allow clicking COD Assist death markers to remove them')}
+            onClick={onToggleCodDeathMarkerRemoveMode}
+          >
+            {codDeathMarkerRemoveMode ? t('Remove Mode On') : t('Remove Mode')}
+          </button>
+
+          <button type="button" style={codAssistButtonStyle} title={t('Remove all COD Assist markers')} onClick={onClearCodDeathMarkers}>
+            {t('Clear COD')}
+          </button>
+        </>
+      )}
+    </div>
+  ) : null;
 
   const rotationStr = `${rotation}°`;
 
@@ -425,7 +510,7 @@ function BottomBar({
     const text = seg ? `${newIndex + 1}` : '-';
     const wide = text.length > 1;
     const segButtonStyle: CSSProperties = {
-      backgroundColor, opacity, padding: `6px ${wide ? 4 : 6}px`, borderRadius: 10, color: seg ? 'white' : undefined, fontSize: wide ? 12 : 14, width: 20, boxSizing: 'border-box', letterSpacing: -1, lineHeight: '10px', fontWeight: 'bold', margin: '0 6px',
+      backgroundColor, opacity, padding: `4px ${wide ? 3 : 5}px`, borderRadius: 8, color: seg ? 'white' : undefined, fontSize: wide ? 11 : 13, width: 18, boxSizing: 'border-box', letterSpacing: -1, lineHeight: '9px', fontWeight: 'bold', margin: '0 4px',
     };
 
     return (
@@ -453,7 +538,7 @@ function BottomBar({
             <>
               {hasAudio && (
                 <GiSoundWaves
-                  style={{ fontSize: '1.6em', padding: '0 .1em', color: waveformMode != null ? primaryTextColor : undefined }}
+                  style={{ fontSize: '1.35em', padding: '0 .08em', color: waveformMode != null ? primaryTextColor : undefined }}
                   role="button"
                   title={t('Show waveform')}
                   onClick={() => toggleWaveformMode()}
@@ -462,14 +547,14 @@ function BottomBar({
               {hasVideo && (
                 <>
                   <FaImages
-                    style={{ fontSize: '1.1em', padding: '0 .2em', color: showThumbnails ? primaryTextColor : undefined }}
+                    style={{ fontSize: '1em', padding: '0 .16em', color: showThumbnails ? primaryTextColor : undefined }}
                     role="button"
                     title={t('Show thumbnails')}
                     onClick={toggleShowThumbnails}
                   />
 
                   <FaKey
-                    style={{ fontSize: '1em', padding: '0 .2em', color: keyframesEnabled ? primaryTextColor : undefined }}
+                    style={{ fontSize: '.95em', padding: '0 .16em', color: keyframesEnabled ? primaryTextColor : undefined }}
                     role="button"
                     title={t('Show keyframes')}
                     onClick={toggleShowKeyframes}
@@ -504,7 +589,7 @@ function BottomBar({
 
         {keyframesEnabled && (
           <IoMdKey
-            size={25}
+            size={22}
             role="button"
             title={t('Seek previous keyframe')}
             style={{ flexShrink: 0, marginRight: 2, transform: mirrorTransform, ...keyframeStyle }}
@@ -515,21 +600,21 @@ function BottomBar({
         {!simpleMode && (
           <FaCaretLeft
             style={{ flexShrink: 0, marginLeft: -6, marginRight: -4 }}
-            size={28}
+            size={24}
             role="button"
             title={t('One frame back')}
             onClick={() => shortStep(-1)}
           />
         )}
 
-        <div role="button" onClick={() => togglePlay()} style={{ ...playStyle, margin: '.1em .1em 0 .2em', background: primaryColor }}>
+        <div role="button" onClick={() => togglePlay()} style={{ ...playStyle, margin: '0 .08em 0 .16em', background: primaryColor }}>
           <PlayPause style={{ fontSize: '.9em' }} />
         </div>
 
         {!simpleMode && (
           <FaCaretRight
             style={{ flexShrink: 0, marginRight: -6, marginLeft: -4 }}
-            size={28}
+            size={24}
             role="button"
             title={t('One frame forward')}
             onClick={() => shortStep(1)}
@@ -539,7 +624,7 @@ function BottomBar({
         {keyframesEnabled && (
           <IoMdKey
             style={{ flexShrink: 0, marginLeft: 2, ...keyframeStyle }}
-            size={25}
+            size={22}
             role="button"
             title={t('Seek next keyframe')}
             onClick={() => seekClosestKeyframe(1)}
@@ -571,9 +656,11 @@ function BottomBar({
         <div style={{ flexBasis: leftRightWidth }} />
       </div>
 
+      {codAssistControls}
+
       <div
         className="no-user-select"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '.1em .3em', gap: '.5em', height: '2em' }}
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 .25em', gap: '.4em', height: '1.55em' }}
       >
         <InvertCutModeButton invertCutSegments={invertCutSegments} setInvertCutSegments={setInvertCutSegments} />
 

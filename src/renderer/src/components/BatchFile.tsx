@@ -15,14 +15,14 @@ function BatchFile({ path, index, isOpen, isSelected, name, onSelect, onDelete, 
   isSelected?: boolean,
   name: string,
   onSelect?: (a: string) => void,
-  onDelete?: (a: string) => void,
+  onDelete?: (path: string, fromContextMenu?: boolean) => void,
   dragging?: boolean,
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   const { t } = useTranslation();
   const contextMenuTemplate = useMemo(() => [
-    { label: t('Remove'), click: () => onDelete?.(path) },
+    { label: t('Remove'), click: () => onDelete?.(path, true) },
   ], [t, onDelete, path]);
 
   useContextMenu(ref, contextMenuTemplate);

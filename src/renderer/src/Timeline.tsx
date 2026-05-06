@@ -203,6 +203,10 @@ function Timeline({
   shouldShowWaveform,
   shouldShowKeyframes,
   thumbnails = [],
+  codDeathMarkers = [],
+  codFinalKillcamMarkers = [],
+  codDeathMarkerRemoveMode,
+  onRemoveCodMarker,
   zoomWindowStartTime,
   zoomWindowEndTime,
   onZoomWindowStartTimeChange,
@@ -249,6 +253,10 @@ function Timeline({
   shouldShowWaveform: boolean;
   shouldShowKeyframes: boolean;
   thumbnails: Thumbnail[];
+  codDeathMarkers: number[];
+  codFinalKillcamMarkers: number[];
+  codDeathMarkerRemoveMode: boolean;
+  onRemoveCodMarker: (type: 'death' | 'finalKillcam', time: number) => void;
   zoomWindowStartTime: number;
   zoomWindowEndTime: number | undefined;
   onZoomWindowStartTimeChange: (a: number) => void;
@@ -1253,6 +1261,49 @@ function Timeline({
                 }}
               />
             ))}
+
+          {!invertCutSegments &&
+            [
+              ...codDeathMarkers.map((time) => ({ time, type: "death" as const, color: "#ff0000" })),
+              ...codFinalKillcamMarkers.map((time) => ({ time, type: "finalKillcam" as const, color: "#f5c542" })),
+            ].map(({ time, type, color }) => {
+              const left = calculateTimelinePercent(time);
+              if (left == null) return null;
+              const isFinalKillcam = type === "finalKillcam";
+
+              return (
+                <button
+                  type="button"
+                  key={`cod-${type}-marker-${time}`}
+                  title={
+                    codDeathMarkerRemoveMode
+                      ? t(isFinalKillcam ? "Remove COD Assist final killcam marker" : "Remove COD Assist death marker")
+                      : t(isFinalKillcam ? "Jump to COD Assist final killcam marker" : "Jump to COD Assist death marker")
+                  }
+                  onMouseDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (codDeathMarkerRemoveMode) onRemoveCodMarker(type, time);
+                    else seekAbs(time);
+                  }}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    bottom: 0,
+                    left,
+                    marginLeft: -2,
+                    width: 4,
+                    padding: 0,
+                    border: 0,
+                    borderRadius: 0,
+                    background: color,
+                    cursor: codDeathMarkerRemoveMode ? "not-allowed" : "pointer",
+                    zIndex: 25,
+                  }}
+                />
+              );
+            })}
 
           {currentTimePercent !== undefined && (
             <motion.div

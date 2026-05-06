@@ -9,6 +9,8 @@ import { produce } from 'immer';
 import screenfull from 'screenfull';
 import type { IpcRendererEvent } from 'electron';
 import { IoMdMenu } from 'react-icons/io';
+import { createWorker, PSM } from 'tesseract.js';
+import type { Worker as TesseractWorker } from 'tesseract.js';
 
 import fromPairs from 'lodash/fromPairs';
 import sum from 'lodash/sum';
@@ -55,7 +57,7 @@ import { getSegColor } from './util/colors';
 import type {
   FileFfprobeMeta } from './ffmpeg';
 import {
-  getStreamFps, isCuttingStart, isCuttingEnd,
+  isCuttingStart, isCuttingEnd,
   readFileFfprobeMeta, getDefaultOutFormat,
   setCustomFfPath as ffmpegSetCustomFfPath,
   isIphoneHevc, isProblematicAvc1, tryMapChaptersToEdl,
@@ -63,6 +65,7 @@ import {
   RefuseOverwriteError, extractSubtitleTrackToSegments,
   mapRecommendedDefaultFormat,
   getFfCommandLine,
+  runFfmpeg,
 } from './ffmpeg';
 import { shouldCopyStreamByDefault, getAudioStreams, getRealVideoStreams, isAudioDefinitelyNotSupported, willPlayerProperlyHandleVideo, doesPlayerSupportHevcPlayback, getSubtitleStreams, enableVideoTrack, enableAudioTrack, canHtml5PlayerPlayStreams, isMatroska } from './util/streams';
 import { exportEdlFile, readEdlFile, loadLlcProject, askForEdlImport } from './edlStore';
@@ -117,21 +120,421 @@ import WhatsNew from './components/WhatsNew';
 import mainApi from './mainApi.js';
 
 const electron = window.require('electron');
-const { lstat, readdir } = window.require('fs/promises');
+const { lstat, readdir, mkdir, writeFile } = window.require('fs/promises');
 const { parse: parsePath, join: pathJoin, basename, dirname } = window.require('path');
 
-const { hasDisabledNetworking, pathToFileURL, lossyMode } = window.require('@electron/remote').require('./index.js');
+const { hasDisabledNetworking, pathToFileURL, lossyMode, configStore } = window.require('@electron/remote').require('./index.js');
 
 
 const hevcPlaybackSupportedPromise = doesPlayerSupportHevcPlayback();
 // eslint-disable-next-line unicorn/prefer-top-level-await
 hevcPlaybackSupportedPromise.catch((err) => console.error(err));
 
-const rememberedDetectedFpsStorageKey = 'llcRememberedDetectedFps';
+const defaultDetectedFps = 60;
+const codDeathMarkerStoreLimit = 200;
+const codAssistDebugDirName = 'cod-assist-debug';
+const codOcrRegions: CodOcrRegionName[] = ['title', 'deathCard', 'respawn', 'killfeed'];
 
-function getRememberedDetectedFps() {
-  const value = Number(window.localStorage.getItem(rememberedDetectedFpsStorageKey));
-  return Number.isFinite(value) && value > 0 ? value : 60;
+function getDefaultDetectedFps() {
+  return defaultDetectedFps;
+}
+
+function getCodDeathMarkerStore() {
+  return configStore.get('codDeathMarkersByFile') ?? {};
+}
+
+function getCodDeathMarkerData(path: string | undefined) {
+  if (path == null) return { markers: [], finalKillcamMarkers: [], visible: true };
+  const data = getCodDeathMarkerStore()[path];
+  return { markers: data?.markers ?? [], finalKillcamMarkers: data?.finalKillcamMarkers ?? [], visible: data?.visible ?? true };
+}
+
+function saveCodDeathMarkerData(path: string, data: { markers: number[], finalKillcamMarkers: number[], visible: boolean }) {
+  const store = getCodDeathMarkerStore();
+  const entries = Object.entries({
+    ...store,
+    [path]: { ...data, updatedAt: Date.now() },
+  })
+    .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
+    .slice(0, codDeathMarkerStoreLimit);
+
+  configStore.set('codDeathMarkersByFile', Object.fromEntries(entries));
+}
+
+function extractJpegsFromBuffer(buffer: Uint8Array) {
+  const images: Uint8Array[] = [];
+  let start = -1;
+
+  for (let i = 0; i < buffer.length - 1; i += 1) {
+    if (buffer[i] === 0xff && buffer[i + 1] === 0xd8) start = i;
+    else if (start !== -1 && buffer[i] === 0xff && buffer[i + 1] === 0xd9) {
+      images.push(buffer.slice(start, i + 2));
+      start = -1;
+      i += 1;
+    }
+  }
+
+  return images;
+}
+
+function analyzeCodAudioCues(buffer: Uint8Array, sampleInterval: number, frameCount: number) {
+  const samplesPerSecond = 8000;
+  const samplesPerFrame = samplesPerSecond * sampleInterval;
+  const rmsByFrame: number[] = [];
+
+  for (let frameIndex = 0; frameIndex < frameCount; frameIndex += 1) {
+    const startSample = frameIndex * samplesPerFrame;
+    const endSample = Math.min(startSample + samplesPerFrame, Math.floor(buffer.length / 2));
+    let sumSquares = 0;
+    let count = 0;
+
+    for (let sampleIndex = startSample; sampleIndex < endSample; sampleIndex += 1) {
+      const byteOffset = sampleIndex * 2;
+      const sample = (buffer[byteOffset] ?? 0) | ((buffer[byteOffset + 1] ?? 0) << 8);
+      const signedSample = sample >= 0x8000 ? sample - 0x10000 : sample;
+      const normalized = signedSample / 32768;
+      sumSquares += normalized * normalized;
+      count += 1;
+    }
+
+    rmsByFrame.push(count > 0 ? Math.sqrt(sumSquares / count) : 0);
+  }
+
+  return rmsByFrame.map((rms, index) => {
+    const previous = rmsByFrame[index - 1] ?? rms;
+    const next = rmsByFrame[index + 1] ?? rms;
+    const suddenDrop = previous > 0.08 && rms < previous * 0.55;
+    const impactThenDrop = rms > 0.12 && next < rms * 0.65;
+    return (suddenDrop ? 0.14 : 0) + (impactThenDrop ? 0.12 : 0);
+  });
+}
+
+type CodFrameCues = {
+  time: number,
+  damageScore: number,
+  text: string,
+  confidence: number,
+  regions: CodOcrRegionResult[],
+  hasDeathCardText: boolean,
+  hasNormalKillcamText: boolean,
+  hasRespawnText: boolean,
+  hasGameWinningKillcamText: boolean,
+  hasKillfeedDeathText: boolean,
+  hasSuicideText: boolean,
+};
+
+type CodOcrRegionName = 'title' | 'deathCard' | 'respawn' | 'killfeed';
+
+type CodOcrRegionResult = {
+  name: CodOcrRegionName,
+  text: string,
+  confidence: number,
+};
+
+type CodAssistDebugReport = {
+  version: 1,
+  createdAt: string,
+  filePath: string,
+  duration: number,
+  sampleInterval: number,
+  markers: {
+    deaths: number[],
+    finalKillcams: number[],
+  },
+  cueFrames: {
+    time: number,
+    damageScore: number,
+    audioScore: number,
+    confidence: number,
+    labels: string[],
+    text: string,
+    regions: CodOcrRegionResult[],
+  }[],
+};
+
+type CodDeathScanJob = {
+  filePath: string,
+  fileDuration: number,
+  hasAudio: boolean,
+  fileName: string,
+};
+
+function normalizeCodOcrText(text: string) {
+  return text
+    .toUpperCase()
+    .replaceAll('|', 'I')
+    .replaceAll('0', 'O')
+    .replaceAll('1', 'I')
+    .replaceAll(/[^A-Z0-9\s]/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim();
+}
+
+function textIncludesLoose(text: string, pattern: RegExp) {
+  return pattern.test(text.replaceAll(/\s+/g, ' '));
+}
+
+function createCodOcrRegionCanvas(bitmap: ImageBitmap, region: CodOcrRegionName) {
+  const cropByRegion: Record<CodOcrRegionName, { x: number, y: number, width: number, height: number }> = {
+    title: { x: 0.12, y: 0.00, width: 0.76, height: 0.24 },
+    deathCard: { x: 0.14, y: 0.34, width: 0.72, height: 0.28 },
+    respawn: { x: 0.12, y: 0.62, width: 0.76, height: 0.34 },
+    killfeed: { x: 0.00, y: 0.12, width: 0.54, height: 0.62 },
+  };
+  const crop = cropByRegion[region];
+  const sourceX = Math.round(bitmap.width * crop.x);
+  const sourceY = Math.round(bitmap.height * crop.y);
+  const sourceWidth = Math.round(bitmap.width * crop.width);
+  const sourceHeight = Math.round(bitmap.height * crop.height);
+  const scale = 2;
+  const outputWidth = 760;
+  const outputHeight = Math.max(120, Math.round((sourceHeight / sourceWidth) * outputWidth));
+  const canvas = document.createElement('canvas');
+  canvas.width = outputWidth * scale;
+  canvas.height = outputHeight * scale;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (context == null) return undefined;
+
+  context.fillStyle = 'black';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.imageSmoothingEnabled = true;
+  context.drawImage(bitmap, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, canvas.width, canvas.height);
+
+  const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+  const { data } = imageData;
+  for (let i = 0; i < data.length; i += 4) {
+    const brightness = (data[i]! + data[i + 1]! + data[i + 2]!) / 3;
+    const value = brightness > 118 ? 255 : 0;
+    data[i] = value;
+    data[i + 1] = value;
+    data[i + 2] = value;
+  }
+  context.putImageData(imageData, 0, 0);
+
+  return canvas;
+}
+
+async function recognizeCodOcrRegion(bitmap: ImageBitmap, region: CodOcrRegionName, ocrWorker: TesseractWorker): Promise<CodOcrRegionResult> {
+  const canvas = createCodOcrRegionCanvas(bitmap, region);
+  if (canvas == null) return { name: region, text: '', confidence: 0 };
+
+  const result = await ocrWorker.recognize(canvas);
+  return {
+    name: region,
+    text: normalizeCodOcrText(result.data.text),
+    confidence: Math.max(0, result.data.confidence ?? 0),
+  };
+}
+
+function getCodCueLabels(cue: CodFrameCues, audioScore = 0) {
+  return [
+    cue.damageScore >= 0.20 ? 'damage' : undefined,
+    cue.hasDeathCardText ? 'death-card' : undefined,
+    cue.hasRespawnText ? 'respawn' : undefined,
+    cue.hasNormalKillcamText ? 'normal-killcam' : undefined,
+    cue.hasGameWinningKillcamText ? 'final-killcam' : undefined,
+    cue.hasKillfeedDeathText ? 'killfeed-death' : undefined,
+    cue.hasSuicideText ? 'suicide' : undefined,
+    audioScore > 0 ? 'audio-drop' : undefined,
+  ].filter((label): label is string => label != null);
+}
+
+function buildCodAssistDebugReport({
+  filePath, fileDuration, sampleInterval, cues, audioCues, deathMarkers, finalKillcamMarkers,
+}: {
+  filePath: string,
+  fileDuration: number,
+  sampleInterval: number,
+  cues: CodFrameCues[],
+  audioCues: number[],
+  deathMarkers: number[],
+  finalKillcamMarkers: number[],
+}): CodAssistDebugReport {
+  return {
+    version: 1,
+    createdAt: new Date().toISOString(),
+    filePath,
+    duration: fileDuration,
+    sampleInterval,
+    markers: {
+      deaths: deathMarkers,
+      finalKillcams: finalKillcamMarkers,
+    },
+    cueFrames: cues
+      .map((cue, index) => {
+        const audioScore = audioCues[index] ?? 0;
+        return {
+          time: cue.time,
+          damageScore: Number(cue.damageScore.toFixed(4)),
+          audioScore: Number(audioScore.toFixed(4)),
+          confidence: Number(cue.confidence.toFixed(1)),
+          labels: getCodCueLabels(cue, audioScore),
+          text: cue.text,
+          regions: cue.regions.filter((region) => region.text.length > 0),
+        };
+      })
+      .filter((frame) => frame.labels.length > 0 || frame.text.length > 0 || frame.damageScore >= 0.12)
+      .slice(0, 800),
+  };
+}
+
+function getSafeCodAssistReportName(path: string) {
+  return `${basename(path).replaceAll(/[<>:"/\\|?*\x00-\x1F]/g, '_')}.${new Date().toISOString().replaceAll(/[:.]/g, '-')}.json`;
+}
+
+async function saveCodAssistDebugReport(path: string, report: CodAssistDebugReport) {
+  const debugDir = pathJoin(dirname(path), codAssistDebugDirName);
+  await mkdir(debugDir, { recursive: true });
+  const reportPath = pathJoin(debugDir, getSafeCodAssistReportName(path));
+  await writeFile(reportPath, JSON.stringify(report, null, 2), 'utf8');
+  return reportPath;
+}
+
+async function analyzeCodDeathFrame(jpeg: Uint8Array, time: number, ocrWorker: TesseractWorker): Promise<CodFrameCues> {
+  const bitmap = await createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }));
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (context == null) return { time, damageScore: 0, text: '', confidence: 0, regions: [], hasDeathCardText: false, hasNormalKillcamText: false, hasRespawnText: false, hasGameWinningKillcamText: false, hasKillfeedDeathText: false, hasSuicideText: false };
+
+  context.drawImage(bitmap, 0, 0);
+
+  const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+  let sampled = 0;
+  let redPixels = 0;
+  let edgeSampled = 0;
+  let edgeRedPixels = 0;
+
+  for (let y = 0; y < height; y += 4) {
+    for (let x = 0; x < width; x += 4) {
+      const offset = (y * width + x) * 4;
+      const r = data[offset]!;
+      const g = data[offset + 1]!;
+      const b = data[offset + 2]!;
+      const isRed = r > 80 && r > g * 1.45 && r > b * 1.25;
+      const isEdge = x < width * 0.22 || x > width * 0.78 || y < height * 0.18 || y > height * 0.82;
+
+      sampled += 1;
+      if (isRed) redPixels += 1;
+      if (isEdge) {
+        edgeSampled += 1;
+        if (isRed) edgeRedPixels += 1;
+      }
+    }
+  }
+
+  const damageScore = sampled > 0 && edgeSampled > 0 ? (edgeRedPixels / edgeSampled) * 1.8 + (redPixels / sampled) * 1.2 : 0;
+  const regions: CodOcrRegionResult[] = [];
+  for (const region of codOcrRegions) {
+    // eslint-disable-next-line no-await-in-loop
+    regions.push(await recognizeCodOcrRegion(bitmap, region, ocrWorker));
+  }
+  bitmap.close();
+
+  const text = regions.map((region) => region.text).filter(Boolean).join(' ');
+  const confidenceRegions = regions.filter((region) => region.text.length > 0);
+  const confidence = confidenceRegions.length > 0 ? sum(confidenceRegions.map((region) => region.confidence)) / confidenceRegions.length : 0;
+  const titleText = regions.find((region) => region.name === 'title')?.text ?? '';
+  const deathCardText = regions.find((region) => region.name === 'deathCard')?.text ?? '';
+  const respawnText = regions.find((region) => region.name === 'respawn')?.text ?? '';
+  const killfeedText = regions.find((region) => region.name === 'killfeed')?.text ?? '';
+
+  const hasGameWinningKillcamText = textIncludesLoose(titleText, /\b(GAME|ROUND|FINAL)\s*(WINNING\s*)?KILL\s*CAM\b/) || textIncludesLoose(titleText, /\b(GAME|ROUND|FINAL)\s*WINNING\s*KILLCAM\b/);
+  const hasNormalKillcamText = !hasGameWinningKillcamText && (textIncludesLoose(titleText, /\bKILL\s*CAM\b/) || titleText.includes('KILLCAM'));
+  const hasDeathCardText = textIncludesLoose(deathCardText, /\bKILLED\s*BY\b/) || textIncludesLoose(text, /\bYOU\s*WERE\s*KILLED\b/);
+  const hasRespawnText = textIncludesLoose(respawnText, /\bRESPAWN\b/) || textIncludesLoose(respawnText, /\bCOPYCAT\b/) || textIncludesLoose(respawnText, /\bPRESS\b/);
+  const hasSuicideText = textIncludesLoose(text, /\bSUICIDE\b/) || textIncludesLoose(text, /\bKILLED\s*YOURSELF\b/) || textIncludesLoose(text, /\bSELF\s*KILL\b/);
+  const hasKillfeedDeathText = hasSuicideText || textIncludesLoose(killfeedText, /\b(KILLED|DIED|DEATH|FELL|CRUSHED|EXPLODED)\b/);
+
+  return { time, damageScore, text, confidence, regions, hasDeathCardText, hasNormalKillcamText, hasRespawnText, hasGameWinningKillcamText, hasKillfeedDeathText, hasSuicideText };
+}
+
+function findCodDeathMarkersFromCues(cues: CodFrameCues[], audioCues: number[]) {
+  const deathCandidates: { time: number, score: number }[] = [];
+  const finalKillcamCandidates: { time: number, score: number }[] = [];
+  const skippedKillcamCommitDelay = 1.25;
+  let lastDamageTime: number | undefined;
+  let pendingDeathTime: number | undefined;
+  let pendingScore = 0;
+
+  function commitPendingDeath(scoreBoost = 0) {
+    if (pendingDeathTime == null) return;
+    deathCandidates.push({ time: pendingDeathTime, score: pendingScore + scoreBoost });
+    pendingDeathTime = undefined;
+    pendingScore = 0;
+    lastDamageTime = undefined;
+  }
+
+  cues.forEach((cue, index) => {
+    const audioScore = audioCues[index] ?? 0;
+    const hasDamageCue = cue.damageScore >= 0.20;
+    const hasRecentDamage = lastDamageTime != null && cue.time - lastDamageTime <= 7;
+    const hasStrongDeathCue = cue.hasDeathCardText || cue.hasSuicideText;
+    const hasRespawnDeathCue = cue.hasRespawnText && (hasRecentDamage || cue.hasKillfeedDeathText || audioScore > 0);
+    const hasKillfeedDeathCue = cue.hasKillfeedDeathText && (cue.hasSuicideText || cue.hasRespawnText || cue.hasDeathCardText || hasRecentDamage);
+    const hasNormalKillcamCue = cue.hasNormalKillcamText;
+    const hasGameWinningKillcamCue = cue.hasGameWinningKillcamText;
+
+    if (hasDamageCue || cue.hasSuicideText) lastDamageTime = cue.time;
+
+    if (hasStrongDeathCue || hasRespawnDeathCue || hasKillfeedDeathCue) {
+      pendingDeathTime ??= cue.time;
+      pendingScore = Math.max(
+        pendingScore,
+        1
+          + audioScore
+          + (hasRecentDamage ? 0.20 : 0)
+          + (cue.hasDeathCardText ? 0.25 : 0)
+          + (cue.hasRespawnText ? 0.15 : 0)
+          + (cue.hasSuicideText ? 0.35 : 0)
+          + (hasKillfeedDeathCue ? 0.15 : 0),
+      );
+    }
+
+    if (hasNormalKillcamCue && pendingDeathTime != null && cue.time - pendingDeathTime <= 5) {
+      pendingScore = Math.max(pendingScore, 1.1);
+      commitPendingDeath(0.20);
+    } else if (pendingDeathTime != null && cue.time - pendingDeathTime > skippedKillcamCommitDelay && pendingScore >= 1) {
+      commitPendingDeath();
+    }
+
+    if (hasGameWinningKillcamCue && pendingDeathTime == null && (lastDamageTime == null || cue.time - lastDamageTime > 7)) {
+      finalKillcamCandidates.push({ time: cue.time, score: 1.2 });
+    }
+
+    if (lastDamageTime != null && cue.time - lastDamageTime > 7) lastDamageTime = undefined;
+  });
+
+  if (pendingDeathTime != null && pendingScore >= 1) commitPendingDeath();
+
+  const deathMarkers = clusterCodDeathCandidates(deathCandidates, 0.5);
+  const finalKillcamMarkers = clusterCodDeathCandidates(finalKillcamCandidates, 0.5)
+    .filter((time) => !deathMarkers.some((deathTime) => Math.abs(time - deathTime) <= 8));
+
+  return { deathMarkers, finalKillcamMarkers };
+}
+
+function clusterCodDeathCandidates(candidates: { time: number, score: number }[], sampleInterval: number) {
+  const clusters: { time: number, score: number }[][] = [];
+  const maxGap = Math.max(6, sampleInterval * 2.5);
+
+  candidates.forEach((candidate) => {
+    const lastCluster = clusters[clusters.length - 1];
+    const lastCandidate = lastCluster?.[lastCluster.length - 1];
+    if (lastCluster == null || lastCandidate == null || candidate.time - lastCandidate.time > maxGap) {
+      clusters.push([candidate]);
+    } else {
+      lastCluster.push(candidate);
+    }
+  });
+
+  return clusters
+    .map((cluster) => {
+      const best = cluster.reduce((bestCandidate, candidate) => (candidate.score > bestCandidate.score ? candidate : bestCandidate), cluster[0]!);
+      return best.time;
+    })
+    .filter((time, index, times) => index === 0 || time - times[index - 1]! >= 8);
 }
 
 function App() {
@@ -147,12 +550,9 @@ function App() {
   const [externalFilesMeta, setExternalFilesMeta] = useState<FilesMeta>({});
   const [customTagsByFile, setCustomTagsByFile] = useState<CustomTagsByFile>({});
   const [paramsByStreamId, setParamsByStreamId] = useState<ParamsByStreamId>(new Map());
-  const [detectedFps, setDetectedFpsState] = useState<number>(() => getRememberedDetectedFps());
-  const setDetectedFps = useCallback((fps: number | undefined) => {
-    if (fps != null && Number.isFinite(fps) && fps > 0) {
-      window.localStorage.setItem(rememberedDetectedFpsStorageKey, String(fps));
-    }
-    setDetectedFpsState(fps);
+  const [detectedFps, setDetectedFpsState] = useState<number>(() => getDefaultDetectedFps());
+  const setDetectedFps = useCallback((fps: number = defaultDetectedFps) => {
+    setDetectedFpsState(Number.isFinite(fps) && fps > 0 ? fps : defaultDetectedFps);
   }, []);
   const [mainFileMeta, setMainFileMeta] = useState<{ ffprobeMeta: FileFfprobeMeta, stats: FileStats }>();
   const [streamsSelectorShown, setStreamsSelectorShown] = useState(false);
@@ -167,11 +567,21 @@ function App() {
   const [exportConfirmOpen, setExportConfirmOpen] = useState(false);
   const [cacheBuster, setCacheBuster] = useState(0);
   const [currentFileExportCount, setCurrentFileExportCount] = useState(0);
+  const [codDeathMarkers, setCodDeathMarkers] = useState<number[]>([]);
+  const [codFinalKillcamMarkers, setCodFinalKillcamMarkers] = useState<number[]>([]);
+  const [codDeathMarkersVisible, setCodDeathMarkersVisible] = useState(true);
+  const [codDeathMarkerFilePath, setCodDeathMarkerFilePath] = useState<string>();
+  const [codDeathMarkerRemoveMode, setCodDeathMarkerRemoveMode] = useState(false);
+  const [codDeathScanRunning, setCodDeathScanRunning] = useState(false);
+  const [codDeathScanStatus, setCodDeathScanStatus] = useState<string>();
+  const [codDeathScanActiveFilePath, setCodDeathScanActiveFilePath] = useState<string>();
+  const [codDeathScanQueue, setCodDeathScanQueue] = useState<CodDeathScanJob[]>([]);
 
   const { fileFormat, setFileFormat, detectedFileFormat, setDetectedFileFormat, isCustomFormatSelected } = useFileFormatState();
 
   // State per application launch
-  const lastOpenedPathRef = useRef<string>();
+  const lastOpenedPathRef = useRef<string | undefined>(configStore.get('lastOpenedMediaFilePath') ?? configStore.get('lastOpenedDirectoryPath'));
+  const currentFilePathRef = useRef<string>();
   const [showRightBar, setShowRightBar] = useState(true);
   const [lastCommandsVisible, setLastCommandsVisible] = useState(false);
   const [settingsVisible, setSettingsVisible] = useState(false);
@@ -223,6 +633,7 @@ function App() {
   const fullscreenUiHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const fullscreenCursorHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const autoPlayNextFileRef = useRef(false);
+  const openFolderPlaylistFileRef = useRef<(path: string) => Promise<void>>(async () => {});
 
   const showFullscreenUiTemporarily = useCallback(() => {
     setFullscreenUiVisible(true);
@@ -241,7 +652,7 @@ function App() {
         const nearRight = event.clientX >= window.innerWidth - rightBarWidth - 30;
 
         setFullscreenLeftBarVisible(nearLeft);
-        setFullscreenRightBarVisible(nearRight);
+        setFullscreenRightBarVisible(nearRight && !nearBottom);
         setFullscreenBottomHover(nearBottom);
 
         if (nearBottom || nearTop) showFullscreenUiTemporarily();
@@ -682,6 +1093,191 @@ function App() {
     }
   }, [renderOverviewWaveform, setWorking, t, working]);
 
+  useEffect(() => {
+    currentFilePathRef.current = filePath;
+  }, [filePath]);
+
+  const runCodDeathScan = useCallback(async ({ filePath: scanFilePath, fileDuration: scanFileDuration, hasAudio: scanHasAudio, fileName: scanFileName }: CodDeathScanJob) => {
+    const sampleInterval = scanFileDuration > 3600 ? 1 : 0.5;
+    setCodDeathScanStatus(t('COD Assist: preparing OCR scan for {{fileName}}', { fileName: scanFileName }));
+
+    try {
+      const { stdout } = await runFfmpeg([
+        '-hide_banner',
+        '-v', 'error',
+        '-i', scanFilePath,
+        '-vf', `fps=${1 / sampleInterval},scale=320:-1`,
+        '-q:v', '5',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        '-',
+      ], { timeout: 0 }, { logCli: false });
+
+      const frames = extractJpegsFromBuffer(stdout);
+      setCodDeathScanStatus(t('COD Assist: OCR scanning {{fileName}}', { fileName: scanFileName }));
+      let audioCues: number[] = [];
+      const ocrWorker = await createWorker('eng');
+      await ocrWorker.setParameters({
+        tessedit_pageseg_mode: PSM.SPARSE_TEXT,
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ',
+        preserve_interword_spaces: '1',
+      });
+
+      if (scanHasAudio) {
+        try {
+          const { stdout: audioStdout } = await runFfmpeg([
+            '-hide_banner',
+            '-v', 'error',
+            '-i', scanFilePath,
+            '-vn',
+            '-ac', '1',
+            '-ar', '8000',
+            '-f', 's16le',
+            '-',
+          ], { timeout: 0 }, { logCli: false });
+          audioCues = analyzeCodAudioCues(audioStdout, sampleInterval, frames.length);
+        } catch (err) {
+          console.warn('Unable to analyze COD Assist audio cues', err);
+        }
+      }
+
+      const cues: CodFrameCues[] = [];
+
+      try {
+        for (let index = 0; index < frames.length; index += 1) {
+          const frame = frames[index];
+          if (frame == null) continue;
+          if (index % 10 === 0) setCodDeathScanStatus(t('COD Assist: OCR scanning {{fileName}} frame {{current}} / {{total}}', { fileName: scanFileName, current: index + 1, total: frames.length }));
+          // eslint-disable-next-line no-await-in-loop
+          cues.push(await analyzeCodDeathFrame(frame, index * sampleInterval, ocrWorker));
+        }
+      } finally {
+        await ocrWorker.terminate();
+      }
+
+      const { deathMarkers, finalKillcamMarkers } = findCodDeathMarkersFromCues(cues, audioCues);
+      const markers = deathMarkers
+        .map((time) => Math.max(0, Math.min(time, scanFileDuration)))
+        .sort((a, b) => a - b);
+      const finalMarkers = finalKillcamMarkers
+        .map((time) => Math.max(0, Math.min(time, scanFileDuration)))
+        .sort((a, b) => a - b);
+      let debugReportPath: string | undefined;
+      try {
+        debugReportPath = await saveCodAssistDebugReport(scanFilePath, buildCodAssistDebugReport({
+          filePath: scanFilePath,
+          fileDuration: scanFileDuration,
+          sampleInterval,
+          cues,
+          audioCues,
+          deathMarkers: markers,
+          finalKillcamMarkers: finalMarkers,
+        }));
+      } catch (err) {
+        console.warn('Unable to save COD Assist debug report', err);
+      }
+
+      saveCodDeathMarkerData(scanFilePath, { markers, finalKillcamMarkers: finalMarkers, visible: true });
+      if (currentFilePathRef.current === scanFilePath) {
+        setCodDeathMarkerFilePath(scanFilePath);
+        setCodDeathMarkers(markers);
+        setCodFinalKillcamMarkers(finalMarkers);
+        setCodDeathMarkersVisible(true);
+      }
+      showNotification({
+        icon: markers.length > 0 || finalMarkers.length > 0 ? 'success' : 'info',
+        text: markers.length > 0 || finalMarkers.length > 0
+          ? t('COD Assist finished {{fileName}}: {{deathCount}} deaths and {{finalCount}} final killcams. Debug report: {{debugReportPath}}', { fileName: scanFileName, deathCount: markers.length, finalCount: finalMarkers.length, debugReportPath: debugReportPath ?? t('not saved') })
+          : t('COD Assist finished {{fileName}}: no likely deaths or final killcams. Debug report: {{debugReportPath}}', { fileName: scanFileName, debugReportPath: debugReportPath ?? t('not saved') }),
+      });
+    } catch (err) {
+      handleError({ err });
+    }
+  }, [handleError, showNotification, t]);
+
+  const findCodDeaths = useCallback(() => {
+    if (!filePath || !hasVideo || !isDurationValid(fileDuration)) return;
+
+    if (codDeathScanActiveFilePath === filePath || codDeathScanQueue.some((job) => job.filePath === filePath)) {
+      showNotification({ icon: 'info', text: t('COD Assist already has {{fileName}} in the scan queue.', { fileName: basename(filePath) }) });
+      return;
+    }
+
+    const job = {
+      filePath,
+      fileDuration,
+      hasAudio,
+      fileName: basename(filePath),
+    };
+
+    setCodDeathScanQueue((queue) => [...queue, job]);
+    showNotification({
+      icon: 'info',
+      text: codDeathScanRunning || codDeathScanQueue.length > 0
+        ? t('Queued COD Assist scan for {{fileName}}.', { fileName: job.fileName })
+        : t('Started COD Assist scan for {{fileName}}.', { fileName: job.fileName }),
+    });
+  }, [codDeathScanActiveFilePath, codDeathScanQueue, codDeathScanRunning, fileDuration, filePath, hasAudio, hasVideo, showNotification, t]);
+
+  useEffect(() => {
+    if (codDeathScanRunning || codDeathScanQueue.length === 0) return;
+
+    const [nextJob] = codDeathScanQueue;
+    if (nextJob == null) return;
+
+    setCodDeathScanQueue((queue) => queue.slice(1));
+    setCodDeathScanRunning(true);
+    setCodDeathScanActiveFilePath(nextJob.filePath);
+
+    void runCodDeathScan(nextJob).finally(() => {
+      setCodDeathScanRunning(false);
+      setCodDeathScanActiveFilePath(undefined);
+      setCodDeathScanStatus(undefined);
+    });
+  }, [codDeathScanQueue, codDeathScanRunning, runCodDeathScan]);
+
+  const toggleCodDeathMarkersVisible = useCallback(() => {
+    setCodDeathMarkersVisible((visible) => !visible);
+  }, []);
+
+  const clearCodDeathMarkers = useCallback(() => {
+    setCodDeathMarkers([]);
+    setCodFinalKillcamMarkers([]);
+  }, []);
+
+  const toggleCodDeathMarkerRemoveMode = useCallback(() => {
+    setCodDeathMarkerRemoveMode((removeMode) => !removeMode);
+  }, []);
+
+  const removeCodMarker = useCallback((type: 'death' | 'finalKillcam', time: number) => {
+    if (type === 'death') {
+      setCodDeathMarkers((markers) => markers.filter((marker) => Math.abs(marker - time) > 0.001));
+    } else {
+      setCodFinalKillcamMarkers((markers) => markers.filter((marker) => Math.abs(marker - time) > 0.001));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (filePath == null) return;
+
+    const savedData = getCodDeathMarkerData(filePath);
+    const markers = savedData.markers
+      .filter((time) => Number.isFinite(time) && time >= 0 && (fileDuration == null || time <= fileDuration))
+      .sort((a, b) => a - b);
+    const finalKillcamMarkers = savedData.finalKillcamMarkers
+      .filter((time) => Number.isFinite(time) && time >= 0 && (fileDuration == null || time <= fileDuration))
+      .sort((a, b) => a - b);
+    setCodDeathMarkerFilePath(filePath);
+    setCodDeathMarkers(markers);
+    setCodFinalKillcamMarkers(finalKillcamMarkers);
+    setCodDeathMarkersVisible(savedData.visible);
+  }, [fileDuration, filePath]);
+
+  useEffect(() => {
+    if (filePath == null || codDeathMarkerFilePath !== filePath) return;
+    saveCodDeathMarkerData(filePath, { markers: codDeathMarkers, finalKillcamMarkers: codFinalKillcamMarkers, visible: codDeathMarkersVisible });
+  }, [codDeathMarkerFilePath, codDeathMarkers, codDeathMarkersVisible, codFinalKillcamMarkers, filePath]);
+
   const shouldShowKeyframes = keyframesEnabled && hasVideo && calcShouldShowKeyframes(zoomedDuration);
   const shouldShowWaveform = calcShouldShowWaveform(zoomedDuration) || overviewWaveform != null;
 
@@ -760,7 +1356,7 @@ function App() {
     setExternalFilesMeta({});
     setCustomTagsByFile({});
     setParamsByStreamId(new Map());
-    setDetectedFps(getRememberedDetectedFps());
+    setDetectedFps(getDefaultDetectedFps());
     setMainFileMeta(undefined);
     setCopyStreamIdsByFile({});
     setStreamsSelectorShown(false);
@@ -774,8 +1370,13 @@ function App() {
     setActiveSubtitleStreamIndex(undefined);
     setHideCompatPlayer(false);
     setExportConfirmOpen(false);
-    setOutputPlaybackRateState(Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
+    setOutputPlaybackRateState(1);
     setCurrentFileExportCount(0);
+    setCodDeathMarkers([]);
+    setCodFinalKillcamMarkers([]);
+    setCodDeathMarkersVisible(true);
+    setCodDeathMarkerFilePath(undefined);
+    setCodDeathMarkerRemoveMode(false);
   }, [videoRef, setCommandedTime, setPlaybackRate, setPreviewFilePath, setUsingDummyVideo, setPlaying, playingRef, setPlaybackMode, cutSegmentsHistory, setDetectedFileFormat, setCopyStreamIdsByFile, setThumbnails, setSubtitlesByStreamId, setOutputPlaybackRateState]);
 
 
@@ -909,19 +1510,19 @@ function App() {
     setSelectedBatchFiles([]);
   }, [askBeforeClose, confirmDialog]);
 
-  const batchListRemoveFile = useCallback((path: string | undefined) => {
+  const batchListRemoveFile = useCallback((path: string | undefined, removeSelected = false) => {
     setBatchFiles((existingBatch) => {
       const index = existingBatch.findIndex((existingFile) => existingFile.path === path);
       if (index === -1) return existingBatch;
-      const newBatch = [...existingBatch];
-      newBatch.splice(index, 1);
-      const newItemAtIndex = newBatch[index];
+
+      const pathsToRemove = removeSelected && path != null && selectedBatchFiles.includes(path) ? new Set(selectedBatchFiles) : new Set([path]);
+      const newBatch = existingBatch.filter((existingFile) => !pathsToRemove.has(existingFile.path));
+      const newItemAtIndex = newBatch[Math.min(index, newBatch.length - 1)];
       if (newItemAtIndex != null) setSelectedBatchFiles([newItemAtIndex.path]);
-      else if (newBatch.length > 0) setSelectedBatchFiles([newBatch[0]!.path]);
       else setSelectedBatchFiles([]);
       return newBatch;
     });
-  }, []);
+  }, [selectedBatchFiles]);
 
   const commonSettings = useMemo(() => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -1079,9 +1680,18 @@ function App() {
     }
   }, [workingRef, ensureWritableOutDir, customOutDir, setWorking, segmentsToChapters, concatFiles, ffmpegExperimental, preserveMovData, movFastStart, preserveMetadataOnMerge, closeBatch, enableOverwriteOutput, hideAllNotifications, t, showOsNotification, openConcatFinishedDialog, handleConcatFailed]);
 
+  const getNextFolderPlaylistPath = useCallback((path: string | undefined) => {
+    if (path == null || folderPlaylistFiles.length < 2) return undefined;
+    const currentIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === path);
+    if (currentIndex === -1) return undefined;
+
+    return folderPlaylistFiles[currentIndex + 1]?.path ?? folderPlaylistFiles[currentIndex - 1]?.path;
+  }, [folderPlaylistFiles]);
+
   const cleanupFiles = useCallback(async (cleanupChoices2: CleanupChoicesType) => {
     // Store paths before we reset state
     const savedPaths = { previewFilePath, sourceFilePath: filePath, projectFilePath: projectFileSavePath };
+    const folderPlaylistPathToOpen = cleanupChoices2.trashSourceFile ? getNextFolderPlaylistPath(savedPaths.sourceFilePath) : undefined;
 
     if (cleanupChoices2.closeFile) {
       batchListRemoveFile(savedPaths.sourceFilePath);
@@ -1103,7 +1713,12 @@ function App() {
 
       await deleteFiles({ paths: pathsToDelete, deleteIfTrashFails: cleanupChoices2.deleteIfTrashFails, signal: abortController.signal });
     }, i18n.t('Unable to delete file'));
-  }, [batchListRemoveFile, clearSegments, filePath, previewFilePath, projectFileSavePath, resetState, setWorking, withErrorHandling]);
+
+    if (folderPlaylistPathToOpen != null) {
+      setWorking(undefined);
+      await openFolderPlaylistFileRef.current(folderPlaylistPathToOpen);
+    }
+  }, [batchListRemoveFile, clearSegments, filePath, getNextFolderPlaylistPath, previewFilePath, projectFileSavePath, resetState, setWorking, withErrorHandling]);
 
   const askForCleanupChoices = useCallback(async () => {
     const trashResponse = await openCleanupFilesDialog(cleanupChoices);
@@ -1567,18 +2182,8 @@ function App() {
 
       // throw new Error('test');
 
-      // eslint-disable-next-line no-inner-declarations
-      function getFps() {
-        if (firstVideoStream != null) return getStreamFps(firstVideoStream);
-        if (firstAudioStream != null) return getStreamFps(firstAudioStream);
-        return undefined;
-      }
-
       if (timecode) setStartTimeOffset(timecode);
-      // Keep FPS at the user's remembered value instead of auto-switching to
-      // metadata-detected FPS values like 75/120 when opening a new file.
-      getFps(); // still evaluate stream FPS for side effects/validation if this changes later
-      setDetectedFps(getRememberedDetectedFps());
+      setDetectedFps(defaultDetectedFps);
       setMainFileMeta({ ffprobeMeta, stats: { size: fileStats.size, atime: fileStats.atimeMs, mtime: fileStats.mtimeMs, ctime: fileStats.ctimeMs, birthtime: fileStats.birthtimeMs } });
       setCopyStreamIdsForPath(fp, () => copyStreamIdsForPathNew);
       setDetectedFileFormat(fileFormatNew);
@@ -1604,6 +2209,9 @@ function App() {
       // This needs to be last, because it triggers <video> to load the video
       // If not, onVideoError might be triggered before setWorking() has been cleared.
       // https://github.com/mifi/lossless-cut/issues/515
+      configStore.set('lastOpenedMediaFilePath', fp);
+      configStore.set('lastOpenedDirectoryPath', dirname(fp));
+      lastOpenedPathRef.current = fp;
       setFilePath(fp);
     } catch (err) {
       if (err instanceof DirectoryAccessDeclinedError) return;
@@ -1675,6 +2283,10 @@ function App() {
       setWorking(undefined);
     }
   }, [workingRef, filePath, setWorking, withErrorHandling, userOpenSingleFile]);
+
+  useEffect(() => {
+    openFolderPlaylistFileRef.current = batchOpenSingleFile;
+  }, [batchOpenSingleFile]);
 
   const batchFileJump = useCallback((direction: number, alsoOpen: boolean) => {
     if (batchFiles.length === 0) return;
@@ -1896,6 +2508,8 @@ function App() {
       console.log(newFilePaths.join('\n'));
 
       lastOpenedPathRef.current = newFilePaths[0]!;
+      if ((await lstat(lastOpenedPathRef.current)).isDirectory()) configStore.set('lastOpenedDirectoryPath', lastOpenedPathRef.current);
+      else configStore.set('lastOpenedDirectoryPath', dirname(lastOpenedPathRef.current));
 
       let firstNewFilePath = newFilePaths[0]!;
 
@@ -2007,13 +2621,15 @@ function App() {
 
   const openFilesDialog = useCallback(async () => {
     // On Windows and Linux an open dialog can not be both a file selector and a directory selector, so if you set `properties` to `['openFile', 'openDirectory']` on these platforms, a directory selector will be shown. #1995
-    const { canceled, filePaths } = await showOpenDialog({ properties: ['openFile', 'multiSelections'], defaultPath: lastOpenedPathRef.current!, title: t('Open file') });
+    const defaultPath = lastOpenedPathRef.current ?? configStore.get('lastOpenedMediaFilePath') ?? configStore.get('lastOpenedDirectoryPath');
+    const { canceled, filePaths } = await showOpenDialog({ properties: ['openFile', 'multiSelections'], ...(defaultPath != null ? { defaultPath } : {}), title: t('Open file') });
     if (canceled) return;
     userOpenFiles(filePaths);
   }, [t, userOpenFiles]);
 
   const openDirDialog = useCallback(async () => {
-    const { canceled, filePaths } = await showOpenDialog({ properties: ['openDirectory', 'multiSelections'], defaultPath: lastOpenedPathRef.current!, title: t('Open folder') });
+    const defaultPath = configStore.get('lastOpenedDirectoryPath') ?? lastOpenedPathRef.current ?? configStore.get('lastOpenedMediaFilePath');
+    const { canceled, filePaths } = await showOpenDialog({ properties: ['openDirectory', 'multiSelections'], ...(defaultPath != null ? { defaultPath } : {}), title: t('Open folder') });
     if (canceled) return;
     userOpenFiles(filePaths);
   }, [t, userOpenFiles]);
@@ -2718,6 +3334,38 @@ function App() {
                     {filePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={filePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} />}
                   </div>
 
+                  {codDeathScanRunning && (
+                    <div
+                      className="no-user-select"
+                      style={{
+                        position: 'absolute',
+                        top: 10,
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        maxWidth: 'min(72vw, 760px)',
+                        padding: '.4em .75em',
+                        borderRadius: 6,
+                        background: 'var(--black-a8)',
+                        color: 'var(--gray-12)',
+                        border: '1px solid var(--gray-7)',
+                        boxShadow: '0 .2em .9em rgba(0,0,0,.35)',
+                        backdropFilter: 'blur(6px)',
+                        fontSize: 13,
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        zIndex: 35,
+                        pointerEvents: 'none',
+                      }}
+                      title={codDeathScanStatus}
+                    >
+                      {codDeathScanQueue.length > 0
+                        ? t('{{status}} · Queue: {{count}}', { status: codDeathScanStatus ?? t('COD Assist: OCR scanning deaths and killcams'), count: codDeathScanQueue.length })
+                        : (codDeathScanStatus ?? t('COD Assist: OCR scanning deaths and killcams'))}
+                    </div>
+                  )}
+
                   {fullscreenActive && filePath != null && (
                     <div
                       className="no-user-select"
@@ -2861,6 +3509,10 @@ function App() {
                   showThumbnails={showThumbnails}
                   neighbouringKeyFrames={neighbouringKeyFrames}
                   thumbnails={thumbnailsSorted}
+                  codDeathMarkers={codDeathMarkersVisible ? codDeathMarkers : []}
+                  codFinalKillcamMarkers={codDeathMarkersVisible ? codFinalKillcamMarkers : []}
+                  codDeathMarkerRemoveMode={codDeathMarkerRemoveMode}
+                  onRemoveCodMarker={removeCodMarker}
                   playerTime={playerTime}
                   commandedTime={commandedTime}
                   relevantTime={relevantTime}
@@ -2949,6 +3601,16 @@ function App() {
                   setPlaybackRate={setPlaybackRate}
                   currentFrame={currentFrame}
                   playbackMode={playbackMode}
+                  onFindCodDeaths={findCodDeaths}
+                  codDeathMarkersCount={codDeathMarkers.length}
+                  codFinalKillcamMarkersCount={codFinalKillcamMarkers.length}
+                  codDeathMarkersVisible={codDeathMarkersVisible}
+                  codDeathMarkerRemoveMode={codDeathMarkerRemoveMode}
+                  codDeathScanRunning={codDeathScanRunning}
+                  codDeathScanQueueCount={codDeathScanQueue.length}
+                  onToggleCodDeathMarkersVisible={toggleCodDeathMarkersVisible}
+                  onToggleCodDeathMarkerRemoveMode={toggleCodDeathMarkerRemoveMode}
+                  onClearCodDeathMarkers={clearCodDeathMarkers}
                 />
               </div>
 
