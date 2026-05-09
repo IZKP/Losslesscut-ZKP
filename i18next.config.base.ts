@@ -2,6 +2,7 @@
 import type { defineConfig } from 'i18next-cli';
 
 const configBase: Parameters<typeof defineConfig>[0] = {
+  locales: ['en'],
   extract: {
     input: [
       'src/renderer/**/*.{ts,tsx}',

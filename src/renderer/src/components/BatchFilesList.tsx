@@ -1,4 +1,4 @@
-import type { DragEvent, DragEventHandler, MouseEvent, MouseEventHandler, Dispatch, SetStateAction } from 'react';
+import type { DragEvent, DragEventHandler, MouseEvent as ReactMouseEvent, MouseEventHandler, Dispatch, SetStateAction } from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion } from 'motion/react';
@@ -15,6 +15,7 @@ import type { BatchFile as BatchFileType } from '../types';
 import useUserSettings from '../hooks/useUserSettings';
 
 const evDedup = (paths: string[]) => [...new Set(paths)];
+const remote = window.require('@electron/remote');
 
 const iconStyle = {
   flexShrink: 0,
@@ -30,7 +31,7 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, selectedPathsForD
   isOpen?: boolean,
   isSelected?: boolean,
   selectedPathsForDrag: string[],
-  onSelect: (ev: MouseEvent, path: string) => void,
+  onSelect: (ev: ReactMouseEvent, path: string) => void,
   onAddToBatch: (path: string) => void,
 }) {
   const handleDragStart = useCallback<DragEventHandler<HTMLDivElement>>((ev) => {
@@ -78,7 +79,7 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, selectedPathsForD
   );
 }
 
-function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, width, batchFiles, setBatchFiles, onBatchFileSelect, batchListRemoveFile, closeBatch, onMergeFilesClick, onBatchConvertToSupportedFormatClick, onDrop, folderPlaylistFiles, onFolderPlaylistFileSelect, addFolderPlaylistFileToBatch }: {
+function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, width, batchFiles, setBatchFiles, onBatchFileSelect, batchListRemoveFile, closeBatch, onMergeFilesClick, onBatchConvertToSupportedFormatClick, onDrop, folderPlaylistFiles, onFolderPlaylistFileSelect, addFolderPlaylistFileToBatch, onDeleteFolderPlaylistFiles }: {
   selectedBatchFiles: string[],
   setSelectedBatchFiles: Dispatch<SetStateAction<string[]>>,
   filePath: string | undefined,
@@ -94,6 +95,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   folderPlaylistFiles: BatchFileType[],
   onFolderPlaylistFileSelect: (path: string) => void,
   addFolderPlaylistFileToBatch: (path: string) => void,
+  onDeleteFolderPlaylistFiles: (paths: string[]) => void,
 }) {
   const { t } = useTranslation();
   const { springAnimation, simpleMode } = useUserSettings();
@@ -156,7 +158,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
     onDrop(ev);
   }, [addFolderPlaylistFilesToBatch, getDraggedFolderPlaylistPaths, onDrop]);
 
-  const handleBatchTabDrop = useCallback<DragEventHandler<HTMLDivElement>>((ev) => {
+  const handleBatchTabDrop = useCallback<DragEventHandler<HTMLElement>>((ev) => {
     const playlistPaths = getDraggedFolderPlaylistPaths(ev);
     if (playlistPaths.length === 0) return;
     ev.preventDefault();
@@ -196,7 +198,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   }, [page, setSelectedBatchFiles]);
 
   const handleBatchFileClickCapture = useCallback<MouseEventHandler<HTMLDivElement>>((ev) => {
-    const path = ev.currentTarget.dataset.path;
+    const path = ev.currentTarget.dataset['path'];
     if (!path) return;
 
     if (suppressClickAfterDragRef.current) {
@@ -270,7 +272,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
         const rect = row.getBoundingClientRect();
         return rect.left <= right && rect.right >= left && rect.top <= bottom && rect.bottom >= top;
       })
-      .map((row) => row.dataset.path)
+      .map((row) => row.dataset['path'])
       .filter((path): path is string => path != null);
 
     setSelectedFolderFiles(evDedup(dragState.baseSelection.concat(selectedByBox)));
@@ -290,7 +292,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   }, [page, selectedFolderFiles]);
 
   useEffect(() => {
-    const handleMouseMove = (ev: MouseEvent) => updateDragSelection(ev.clientX, ev.clientY);
+    const handleMouseMove = (ev: globalThis.MouseEvent) => updateDragSelection(ev.clientX, ev.clientY);
     const handleMouseUp = () => clearDragSelection();
 
     document.addEventListener('mousemove', handleMouseMove);
@@ -327,7 +329,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
     lastSelectedFolderPathRef.current = path;
   }, []);
 
-  const handleFolderFileSelect = useCallback((ev: MouseEvent, path: string) => {
+  const handleFolderFileSelect = useCallback((ev: ReactMouseEvent, path: string) => {
     if (suppressClickAfterDragRef.current || dragSelectionRef.current?.active) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -352,6 +354,51 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
     lastSelectedFolderPathRef.current = path;
     onFolderPlaylistFileSelect(path);
   }, [onFolderPlaylistFileSelect, selectFolderRange, toggleFolderSelection]);
+
+  const deleteFolderSelection = useCallback((paths: string[]) => {
+    const uniquePaths = evDedup(paths);
+    if (uniquePaths.length === 0) return;
+    onDeleteFolderPlaylistFiles(uniquePaths);
+    setSelectedFolderFiles((existingSelection) => existingSelection.filter((path) => !uniquePaths.includes(path)));
+  }, [onDeleteFolderPlaylistFiles]);
+
+  useEffect(() => {
+    if (page !== 'folder') return undefined;
+
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.target !== document.body) return;
+      if (ev.code !== 'Delete') return;
+      if (selectedFolderFiles.length === 0) return;
+
+      ev.preventDefault();
+      ev.stopPropagation();
+      deleteFolderSelection(selectedFolderFiles);
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [deleteFolderSelection, page, selectedFolderFiles]);
+
+  const handleFolderContextMenu = useCallback((ev: ReactMouseEvent, path: string) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const paths = selectedFolderFiles.includes(path) ? selectedFolderFiles : [path];
+    const count = paths.length;
+    setSelectedFolderFiles(paths);
+    lastSelectedFolderPathRef.current = path;
+    remote.Menu.buildFromTemplate([
+      {
+        label: count > 1 ? `Move ${count} files to Recycle Bin` : 'Move to Recycle Bin',
+        click: () => deleteFolderSelection(paths),
+      },
+      { type: 'separator' },
+      {
+        label: count > 1 ? `Add ${count} files to batch list` : 'Add to batch list',
+        click: () => addFolderPlaylistFilesToBatch(paths),
+      },
+    ]).popup({ window: remote.getCurrentWindow() });
+  }, [addFolderPlaylistFilesToBatch, deleteFolderSelection, selectedFolderFiles]);
 
   const SortIcon = sortDesc ? FaSortAlphaDown : FaSortAlphaUp;
 
@@ -543,7 +590,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
               <div style={{ opacity: 0.7, fontSize: 12, padding: '.6em' }}>Open a video to scan its folder.</div>
             )}
             {folderPlaylistFiles.map(({ path, name }, index) => (
-              <div key={path} data-folder-row="true" data-path={path}>
+              <div key={path} data-folder-row="true" data-path={path} onContextMenu={(ev) => handleFolderContextMenu(ev, path)}>
                 <PlaylistFile
                   index={index}
                   path={path}

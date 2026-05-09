@@ -1,6 +1,6 @@
 {
   "name": "lossless-cut",
-  "productName": "LosslessCut",
+  "productName": "LosslessCut ZKP",
   "description": "The swiss army knife of lossless video/audio editing",
   "copyright": "Copyright © 2021 ${author}",
   "version": "3.68.0-zkp.1",
@@ -172,7 +172,7 @@
     "asar": {
       "smartUnpack": false
     },
-    "appId": "no.mifi.losslesscut",
+    "appId": "com.zkp.losslesscut",
     "artifactName": "${productName}-${os}-${arch}.${ext}",
     "extraResources": [
       {
@@ -426,8 +426,8 @@
       ]
     },
     "appx": {
-      "applicationId": "LosslessCut",
-      "identityName": "57275mifi.no.LosslessCut",
+      "applicationId": "LosslessCutZKP",
+      "identityName": "zkp.losslesscut.zkp",
       "publisher": "CN=2C479316-22A8-4D63-BC38-F0FB9AB0B974",
       "publisherDisplayName": "mifi.no"
     },

@@ -1,22 +1,21 @@
+import type { ChangeEventHandler, CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCallback, useMemo } from 'react';
 import { nanoid } from 'nanoid';
 
-import * as Dialog from './Dialog';
 import useUserSettings from '../hooks/useUserSettings';
 import Select from './Select';
-import { DialogButton } from './Button';
 import { DirectoryAccessDeclinedError } from '../../errors';
 
 const changeMagicValue = nanoid();
 
-export default function OutDirSelector({ children }: { children: React.ReactNode }) {
-  const { customOutDir, setCustomOutDir, recentCustomOutDirs, changeOutDir, setRecentCustomOutDirs, ensureWritableOutDirWithFilePath } = useUserSettings();
+export default function OutDirSelector({ outputDir, style }: { outputDir: string | undefined, style?: CSSProperties }) {
+  const { customOutDir, setCustomOutDir, recentCustomOutDirs, changeOutDir, ensureWritableOutDirWithFilePath } = useUserSettings();
   const { t } = useTranslation();
 
-  const handleChange = useCallback<React.ChangeEventHandler<HTMLSelectElement>>(async (e) => {
+  const handleChange = useCallback<ChangeEventHandler<HTMLSelectElement>>(async (e) => {
     if (e.target.value === changeMagicValue) {
-      changeOutDir();
+      await changeOutDir();
     } else {
       const newOutDir = e.target.value === '' ? undefined : e.target.value;
       try {
@@ -29,42 +28,28 @@ export default function OutDirSelector({ children }: { children: React.ReactNode
     }
   }, [changeOutDir, ensureWritableOutDirWithFilePath, setCustomOutDir]);
 
-  const history = useMemo(() => recentCustomOutDirs.filter((dir) => (customOutDir == null || dir !== customOutDir)), [customOutDir, recentCustomOutDirs]);
+  const history = useMemo(() => recentCustomOutDirs
+    .filter((dir) => dir !== customOutDir && dir !== outputDir)
+    .slice(0, 10), [customOutDir, outputDir, recentCustomOutDirs]);
 
   return (
-    <Dialog.Root>
-      <Dialog.Trigger asChild>
-        {children}
-      </Dialog.Trigger>
-
-      <Dialog.Portal>
-        <Dialog.Overlay />
-
-        <Dialog.Content aria-describedby={undefined}>
-          <Dialog.Title>{t('Working directory')}</Dialog.Title>
-          <Dialog.Description>{t('This is where working files and exported files are stored.')}</Dialog.Description>
-
-          <Select style={{ width: '100%' }} value={customOutDir ?? ''} onChange={handleChange}>
-            <option value={changeMagicValue}>{t('Choose directory')}...</option>
-            {customOutDir != null && (
-              <option value={customOutDir}>{customOutDir}</option>
-            )}
-            <option value="">{t('Same directory as input file')}</option>
-            {history.map((dir) => (
-              <option key={dir} value={dir}>{dir}</option>
-            ))}
-          </Select>
-
-          <Dialog.ButtonRow>
-            <DialogButton onClick={() => setRecentCustomOutDirs([])}>{t('Clear recents')}</DialogButton>
-            <Dialog.Close asChild>
-              <DialogButton primary>{t('Done')}</DialogButton>
-            </Dialog.Close>
-          </Dialog.ButtonRow>
-
-          <Dialog.CloseButton />
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <Select
+      title={outputDir}
+      style={{ width: '100%', minWidth: 220, maxWidth: 420, height: '1.8em', ...style }}
+      value={customOutDir ?? ''}
+      onChange={handleChange}
+    >
+      <option value="">{outputDir != null ? t('Same as input: {{outputDir}}', { outputDir }) : t('Same directory as input file')}</option>
+      {customOutDir != null && (
+        <option value={customOutDir}>{customOutDir}</option>
+      )}
+      {history.length > 0 && (
+        <option disabled>{t('Recent output paths')}</option>
+      )}
+      {history.map((dir) => (
+        <option key={dir} value={dir}>{dir}</option>
+      ))}
+      <option value={changeMagicValue}>{t('Choose directory')}...</option>
+    </Select>
   );
 }

@@ -3,7 +3,7 @@ import Store from 'electron-store';
 import electron from 'electron';
 import { join, dirname } from 'node:path';
 import assert from 'node:assert';
-import { copyFile } from 'node:fs/promises';
+import { copyFile, readFile } from 'node:fs/promises';
 
 import type { KeyBinding, Config } from '../common/types.js';
 import logger from './logger.js';
@@ -100,6 +100,7 @@ const defaults: Config = {
   lastAppVersion: app.getVersion(),
   captureFormat: 'jpeg',
   customOutDir: undefined,
+  recentCustomOutDirs: undefined,
   keyframeCut: true,
   autoMerge: false,
   autoDeleteMergedSegments: true,
@@ -144,6 +145,7 @@ const defaults: Config = {
   lastOpenedMediaFilePath: undefined,
   lastOpenedDirectoryPath: undefined,
   codDeathMarkersByFile: undefined,
+  zkpLegacyKeyBindingsImported: undefined,
   enableAutoHtml5ify: true,
   keyBindings: defaultKeyBindings,
   customFfPath: undefined,
@@ -241,6 +243,46 @@ async function tryBackupConfigFile(oldConfigVersion: number, appVersion: string)
     logger.info(`Backed up config file to ${backupPath}`);
   } catch (err) {
     logger.error('Failed to backup config file', err);
+  }
+}
+
+function keyBindingRow({ keys, action }: KeyBinding) {
+  return `${action}\0${keys}`;
+}
+
+function keyBindingsMatch(first: KeyBinding[], second: KeyBinding[]) {
+  if (first.length !== second.length) return false;
+  return first.every((binding, index) => keyBindingRow(binding) === keyBindingRow(second[index]!));
+}
+
+function mergeLegacyKeyBindings(legacyKeyBindings: KeyBinding[], currentKeyBindings: KeyBinding[]) {
+  const legacyActions = new Set(legacyKeyBindings.map(({ action }) => action));
+  return [
+    ...legacyKeyBindings,
+    ...currentKeyBindings.filter(({ action }) => !legacyActions.has(action)),
+  ];
+}
+
+async function maybeImportZkpLegacyKeyBindings() {
+  if (!isWindows || !app.name.includes('ZKP')) return;
+  if (store.get('zkpLegacyKeyBindingsImported')) return;
+
+  const currentKeyBindings: KeyBinding[] = store.get('keyBindings');
+  if (!keyBindingsMatch(currentKeyBindings, defaultKeyBindings)) return;
+
+  const legacyConfigPath = join(app.getPath('appData'), 'LosslessCut', configFileName);
+  if (!(await pathExists(legacyConfigPath))) return;
+
+  try {
+    const legacyConfig = JSON.parse(await readFile(legacyConfigPath, 'utf8')) as Partial<Config>;
+    const legacyKeyBindings = legacyConfig.keyBindings;
+    if (!Array.isArray(legacyKeyBindings) || legacyKeyBindings.length === 0) return;
+
+    logger.info('Importing legacy LosslessCut key bindings for ZKP build', legacyConfigPath);
+    set('keyBindings', mergeLegacyKeyBindings(legacyKeyBindings, currentKeyBindings));
+    set('zkpLegacyKeyBindingsImported', true);
+  } catch (err) {
+    logger.error('Failed to import legacy LosslessCut key bindings for ZKP build', err);
   }
 }
 
@@ -404,4 +446,6 @@ export async function init({ customConfigDir }: { customConfigDir: string | unde
     logger.info('Migrated config to version 2');
     set('version', 2);
   }
+
+  await maybeImportZkpLegacyKeyBindings();
 }

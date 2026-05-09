@@ -12,6 +12,7 @@ import type { ConfirmDialog, ShowGenericDialog } from './components/GenericDialo
 export type UserSettingsContextType = Omit<UserSettingsRoot, 'settings'> & UserSettingsRoot['settings'] & {
   toggleCaptureFormat: () => void,
   changeOutDir: () => Promise<void>,
+  ensureWritableOutDirWithFilePath: (options: { outDir: string | undefined }) => Promise<string | undefined>,
   toggleKeyframeCut: (showMessage?: boolean) => void,
   toggleExportConfirmEnabled: () => void,
   toggleSimpleMode: () => void,

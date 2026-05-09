@@ -605,7 +605,7 @@ function App() {
 
   const allUserSettings = useUserSettingsRoot();
   const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion } = allUserSettings.settings;
-  const { setCaptureFormat, setCustomOutDir, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, prefersReducedMotion } = allUserSettings;
+  const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, prefersReducedMotion } = allUserSettings;
 
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(!simpleMode);
 
@@ -924,6 +924,15 @@ function App() {
 
   const { ensureWritableOutDir, ensureAccessToSourceDir } = useDirectoryAccess({ setCustomOutDir });
 
+  const rememberRecentOutDir = useCallback((dir: string | undefined) => {
+    if (dir == null) return;
+    setRecentCustomOutDirs((existingDirs) => [dir, ...existingDirs.filter((existingDir) => existingDir !== dir)].slice(0, 10));
+  }, [setRecentCustomOutDirs]);
+
+  const ensureWritableOutDirWithFilePath = useCallback(({ outDir }: { outDir: string | undefined }) => (
+    ensureWritableOutDir({ inputPath: filePath, outDir })
+  ), [ensureWritableOutDir, filePath]);
+
   const toggleCaptureFormat = useCallback(() => setCaptureFormat((f) => {
     const captureFormats: CaptureFormat[] = ['jpeg', 'png', 'webp'];
     let index = captureFormats.indexOf(f);
@@ -958,8 +967,11 @@ function App() {
 
   const changeOutDir = useCallback(async () => {
     const newOutDir = await askForOutDir(outputDir);
-    if (newOutDir) setCustomOutDir(newOutDir);
-  }, [outputDir, setCustomOutDir]);
+    if (newOutDir) {
+      setCustomOutDir(newOutDir);
+      rememberRecentOutDir(newOutDir);
+    }
+  }, [outputDir, rememberRecentOutDir, setCustomOutDir]);
 
   const clearOutDir = useCallback(async () => {
     try {
@@ -989,9 +1001,9 @@ function App() {
     const { settings, ...rest } = allUserSettings;
 
     return {
-      ...settings, ...rest, toggleCaptureFormat, changeOutDir, toggleKeyframeCut, toggleExportConfirmEnabled, toggleSimpleMode, toggleSafeOutputFileName, effectiveExportMode,
+      ...settings, ...rest, toggleCaptureFormat, changeOutDir, ensureWritableOutDirWithFilePath, toggleKeyframeCut, toggleExportConfirmEnabled, toggleSimpleMode, toggleSafeOutputFileName, effectiveExportMode,
     };
-  }, [allUserSettings, changeOutDir, effectiveExportMode, toggleCaptureFormat, toggleExportConfirmEnabled, toggleKeyframeCut, toggleSafeOutputFileName, toggleSimpleMode]);
+  }, [allUserSettings, changeOutDir, effectiveExportMode, ensureWritableOutDirWithFilePath, toggleCaptureFormat, toggleExportConfirmEnabled, toggleKeyframeCut, toggleSafeOutputFileName, toggleSimpleMode]);
 
   const segColorsContext = useMemo<SegColorsContextType>(() => ({
     getSegColor: (seg: SegmentColorIndex | undefined) => {
@@ -1688,6 +1700,50 @@ function App() {
     return folderPlaylistFiles[currentIndex + 1]?.path ?? folderPlaylistFiles[currentIndex - 1]?.path;
   }, [folderPlaylistFiles]);
 
+  const getNextFolderPlaylistPathAfterRemoving = useCallback((path: string | undefined, pathsToRemove: Set<string>) => {
+    if (path == null) return undefined;
+    const currentIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === path);
+    if (currentIndex === -1) return undefined;
+
+    const nextFile = folderPlaylistFiles.slice(currentIndex + 1).find((folderPlaylistFile) => !pathsToRemove.has(folderPlaylistFile.path))
+      ?? [...folderPlaylistFiles.slice(0, currentIndex)].reverse().find((folderPlaylistFile) => !pathsToRemove.has(folderPlaylistFile.path));
+
+    return nextFile?.path;
+  }, [folderPlaylistFiles]);
+
+  const deleteFolderPlaylistFiles = useCallback(async (paths: string[]) => {
+    if (paths.length === 0 || workingRef.current) return;
+
+    const pathsToDelete = [...new Set(paths)];
+    const pathsToDeleteSet = new Set(pathsToDelete);
+    const folderPlaylistPathToOpen = pathsToDeleteSet.has(filePath ?? '') ? getNextFolderPlaylistPathAfterRemoving(filePath, pathsToDeleteSet) : undefined;
+
+    setFolderPlaylistFiles((existingFiles) => existingFiles.filter((existingFile) => !pathsToDeleteSet.has(existingFile.path)));
+    setBatchFiles((existingFiles) => existingFiles.filter((existingFile) => !pathsToDeleteSet.has(existingFile.path)));
+    setSelectedBatchFiles((existingSelection) => existingSelection.filter((path) => !pathsToDeleteSet.has(path)));
+
+    if (pathsToDeleteSet.has(filePath ?? '')) {
+      resetState();
+      clearSegments();
+      await new Promise((resolve) => window.setTimeout(resolve, 100));
+    }
+
+    try {
+      await withErrorHandling(async () => {
+        const abortController = new AbortController();
+        setWorking({ text: i18n.t('Moving to Recycle Bin'), abortController });
+        await deleteFiles({ paths: pathsToDelete, signal: abortController.signal });
+      }, i18n.t('Unable to delete file'));
+
+      if (folderPlaylistPathToOpen != null) {
+        setWorking(undefined);
+        await openFolderPlaylistFileRef.current(folderPlaylistPathToOpen);
+      }
+    } finally {
+      setWorking(undefined);
+    }
+  }, [clearSegments, filePath, getNextFolderPlaylistPathAfterRemoving, resetState, setWorking, withErrorHandling, workingRef]);
+
   const cleanupFiles = useCallback(async (cleanupChoices2: CleanupChoicesType) => {
     // Store paths before we reset state
     const savedPaths = { previewFilePath, sourceFilePath: filePath, projectFilePath: projectFileSavePath };
@@ -1896,6 +1952,7 @@ function App() {
 
       // Note: this should be after cleanup, so we don't accidentally open two dialogs at the same time, leading to error *and* success dialog simultaneously https://github.com/mifi/lossless-cut/issues/2609
       const revealPath = willMerge && mergedOutFilePath != null ? mergedOutFilePath : outFiles[0]!.path;
+      rememberRecentOutDir(dirname(revealPath));
       if (!hideAllNotifications) {
         showOsNotification(i18n.t('Export finished'));
         openCutFinishedDialog({ filePath: revealPath, warnings: [...warnings], notices: [...notices] });
@@ -1932,7 +1989,7 @@ function App() {
       setWorking(undefined);
       setProgress(undefined);
     }
-  }, [filePath, numStreamsToCopy, haveInvalidSegs, workingRef, setWorking, segmentsToChaptersOnly, cutFileTemplateOrDefault, generateCutFileNames, cutMultiple, outputDir, customOutDir, fileFormat, fileDuration, isRotationSet, effectiveRotation, copyFileStreams, allFilesMeta, keyframeCut, segmentsToExport, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, detectedFps, willMerge, enableOverwriteOutput, exportConfirmEnabled, mainFileFormat, mainStreams, exportExtraStreams, areWeCutting, simpleMode, prefersReducedMotion, cleanupChoices, hideAllNotifications, segmentsOrInverse.selected, t, cutMergedFileTemplateOrDefault, segmentsToChapters, invertCutSegments, generateCutMergedFileNames, concatCutSegments, autoDeleteMergedSegments, tryDeleteFiles, nonCopiedExtraStreams, extractStreams, askForCleanupChoices, cleanupFiles, showOsNotification, openCutFinishedDialog, handleExportFailed]);
+  }, [filePath, numStreamsToCopy, haveInvalidSegs, workingRef, setWorking, segmentsToChaptersOnly, cutFileTemplateOrDefault, generateCutFileNames, cutMultiple, outputDir, customOutDir, fileFormat, fileDuration, isRotationSet, effectiveRotation, copyFileStreams, allFilesMeta, keyframeCut, segmentsToExport, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, detectedFps, willMerge, enableOverwriteOutput, exportConfirmEnabled, mainFileFormat, mainStreams, exportExtraStreams, areWeCutting, simpleMode, prefersReducedMotion, cleanupChoices, hideAllNotifications, segmentsOrInverse.selected, t, cutMergedFileTemplateOrDefault, segmentsToChapters, invertCutSegments, generateCutMergedFileNames, concatCutSegments, autoDeleteMergedSegments, tryDeleteFiles, nonCopiedExtraStreams, extractStreams, askForCleanupChoices, cleanupFiles, showOsNotification, openCutFinishedDialog, handleExportFailed, rememberRecentOutDir]);
 
   const onExportPress = useCallback(async () => {
     if (!filePath) return;
@@ -3225,6 +3282,7 @@ function App() {
                       folderPlaylistFiles={folderPlaylistFiles}
                       onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
                       addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
+                      onDeleteFolderPlaylistFiles={deleteFolderPlaylistFiles}
                     />
                 </div>
               )}
@@ -3295,6 +3353,7 @@ function App() {
                       folderPlaylistFiles={folderPlaylistFiles}
                       onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
                       addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
+                      onDeleteFolderPlaylistFiles={deleteFolderPlaylistFiles}
                     />
                   )}
                 </AnimatePresence>
@@ -3546,7 +3605,6 @@ function App() {
                   playing={playing}
                   isFileOpened={isFileOpened}
                   onWheel={onTimelineWheel}
-                  goToTimecode={goToTimecode}
                   darkMode={darkMode}
                   setCutTime={setCutTime}
                 />

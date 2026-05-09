@@ -218,7 +218,6 @@ function Timeline({
   isFileOpened,
   onWheel,
   commandedTimeRef,
-  goToTimecode,
   darkMode,
   setCutTime,
 }: {
@@ -268,7 +267,6 @@ function Timeline({
   isFileOpened: boolean;
   onWheel: WheelEventHandler;
   commandedTimeRef: MutableRefObject<number>;
-  goToTimecode: () => void;
   darkMode: boolean;
   setCutTime: UseSegments["setCutTime"];
 }) {
@@ -564,7 +562,7 @@ function Timeline({
                 index,
                 segId: segment.segId,
                 start: segment.start,
-                end: segment.end,
+                ...(segment.end != null ? { end: segment.end } : {}),
               })),
           },
         };
@@ -854,7 +852,10 @@ function Timeline({
     // built-in selected-segment removal flow. That removes the whole segment
     // and its cutpoint pins, instead of only removing one cutpoint.
     if (indexes.length === 1 && selectOnlySegment != null && removeSelectedSegments != null) {
-      const segment = cutSegments[indexes[0]];
+      const [index] = indexes;
+      if (index == null) return;
+
+      const segment = cutSegments[index];
       if (segment == null) return;
 
       selectOnlySegment(segment);

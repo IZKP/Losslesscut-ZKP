@@ -30,7 +30,7 @@ export default ({ port, onKeyboardAction }: {
     // eslint-disable-next-line prefer-destructuring
     const action = req.params['action'];
     const parameters = req.body as unknown;
-    assert(action != null);
+    assert(typeof action === 'string');
     await onKeyboardAction(action, [parameters]);
     res.end();
   }));
