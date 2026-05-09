@@ -172,6 +172,7 @@ export type ParamsByStreamId = Map<string, Map<number, StreamParams>>;
 export interface BatchFile {
   path: string,
   name: string,
+  missing?: boolean,
 }
 
 export type KeyboardLayoutMap = Map<string, string>;

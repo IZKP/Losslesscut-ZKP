@@ -101,6 +101,7 @@ const defaults: Config = {
   captureFormat: 'jpeg',
   customOutDir: undefined,
   recentCustomOutDirs: undefined,
+  savedCustomOutDirs: undefined,
   keyframeCut: true,
   autoMerge: false,
   autoDeleteMergedSegments: true,

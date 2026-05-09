@@ -8,11 +8,12 @@ import { CSS } from '@dnd-kit/utilities';
 import useContextMenu from '../hooks/useContextMenu';
 import { dangerColor, primaryColor, primaryTextColor } from '../colors';
 
-function BatchFile({ path, index, isOpen, isSelected, name, onSelect, onDelete, dragging }: {
+function BatchFile({ path, index, isOpen, isSelected, missing, name, onSelect, onDelete, dragging }: {
   path: string,
   index: number,
   isOpen?: boolean,
   isSelected?: boolean,
+  missing?: boolean,
   name: string,
   onSelect?: (a: string) => void,
   onDelete?: (path: string, fromContextMenu?: boolean) => void,
@@ -42,18 +43,20 @@ function BatchFile({ path, index, isOpen, isSelected, name, onSelect, onDelete, 
 
   const style = useMemo<CSSProperties>(() => ({
     visibility: sortable.isDragging ? 'hidden' : undefined,
-    opacity: dragging ? 0.6 : 1,
+    opacity: dragging ? 0.6 : missing ? 0.42 : 1,
     transform: CSS.Transform.toString(sortable.transform),
     transition: sortable.transition,
     background: isSelected ? 'var(--gray-7)' : undefined,
-    cursor: dragging ? 'grabbing' : 'default',
+    cursor: dragging ? 'grabbing' : missing ? 'not-allowed' : 'default',
     fontSize: 13,
     padding: '.2em .2em .2em .4em',
     display: 'flex',
     alignItems: 'center',
     alignContent: 'flex-start',
     borderRight: `.3em solid ${isOpen ? primaryColor : 'transparent'}`,
-  }), [sortable.isDragging, sortable.transform, sortable.transition, dragging, isSelected, isOpen]);
+    color: missing ? 'var(--gray-10)' : undefined,
+    filter: missing ? 'grayscale(1)' : undefined,
+  }), [sortable.isDragging, sortable.transform, sortable.transition, dragging, missing, isSelected, isOpen]);
 
   const handleClick = useCallback<MouseEventHandler<HTMLDivElement>>((e) => {
     onSelect?.(path);
@@ -76,10 +79,10 @@ function BatchFile({ path, index, isOpen, isSelected, name, onSelect, onDelete, 
       role="button"
       tabIndex={-1}
       style={style}
-      title={path}
+      title={missing ? `${path}\nFile moved or missing` : path}
       onClick={handleClick}
     >
-      <FaFile style={{ color: isSelected ? primaryTextColor : undefined, flexShrink: 0, fontSize: '1em', marginRight: '.1em' }} />
+      <FaFile style={{ color: missing ? 'var(--gray-10)' : isSelected ? primaryTextColor : undefined, flexShrink: 0, fontSize: '1em', marginRight: '.1em' }} />
       <div style={{ flexShrink: 0, marginRight: '.1em' }}>{index + 1}.</div>
       <div style={{ whiteSpace: 'nowrap', overflow: 'hidden', direction: 'rtl' }}>
         <span style={{ direction: 'ltr', unicodeBidi: 'isolate', display: 'inline-block' }}>{name}</span>

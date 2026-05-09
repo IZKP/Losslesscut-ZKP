@@ -7,6 +7,14 @@ export interface KeyBinding {
   action: KeyboardAction,
 }
 
+export interface SavedOutputFolder {
+  id: string,
+  label: string,
+  group: string,
+  path: string,
+  updatedAt: number,
+}
+
 export type CaptureFormat = 'jpeg' | 'png' | 'webp';
 
 export type TimecodeFormat = 'timecodeWithDecimalFraction' | 'frameCount' | 'seconds' | 'timecodeWithFramesFraction';
@@ -27,6 +35,7 @@ export interface Config {
   captureFormat: CaptureFormat,
   customOutDir: string | undefined,
   recentCustomOutDirs: string[] | undefined,
+  savedCustomOutDirs: SavedOutputFolder[] | undefined,
   keyframeCut: boolean,
   autoMerge: boolean,
   autoDeleteMergedSegments: boolean,

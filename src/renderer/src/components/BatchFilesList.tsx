@@ -24,12 +24,13 @@ const iconStyle = {
   padding: '.2em .3em',
 };
 
-function PlaylistFile({ path, index, name, isOpen, isSelected, selectedPathsForDrag, onSelect, onAddToBatch }: {
+function PlaylistFile({ path, index, name, isOpen, isSelected, missing, selectedPathsForDrag, onSelect, onAddToBatch }: {
   path: string,
   index: number,
   name: string,
   isOpen?: boolean,
   isSelected?: boolean,
+  missing?: boolean,
   selectedPathsForDrag: string[],
   onSelect: (ev: ReactMouseEvent, path: string) => void,
   onAddToBatch: (path: string) => void,
@@ -45,8 +46,8 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, selectedPathsForD
     <div
       role="button"
       tabIndex={-1}
-      draggable
-      title={path}
+      draggable={!missing}
+      title={missing ? `${path}\nFile moved or missing` : path}
       onDragStart={handleDragStart}
       onClick={(ev) => onSelect(ev, path)}
       style={{
@@ -58,8 +59,11 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, selectedPathsForD
         background: isSelected ? 'var(--gray-6)' : (isOpen ? 'var(--gray-7)' : undefined),
         outline: isSelected ? `1px solid ${primaryColor}` : undefined,
         boxShadow: isSelected ? `inset 0 0 8px ${primaryColor}` : undefined,
-        cursor: 'default',
+        cursor: missing ? 'not-allowed' : 'default',
         gap: '.35em',
+        opacity: missing ? 0.42 : 1,
+        color: missing ? 'var(--gray-10)' : undefined,
+        filter: missing ? 'grayscale(1)' : undefined,
       }}
     >
       <div style={{ flexShrink: 0, minWidth: '2.2em', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{index + 1}.</div>
@@ -69,9 +73,10 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, selectedPathsForD
       <FaPlus
         role="button"
         title="Add to batch list"
-        style={{ color: primaryColor, fontSize: '.9em', flexShrink: 0, cursor: 'pointer', padding: '.25em' }}
+        style={{ color: missing ? 'var(--gray-10)' : primaryColor, fontSize: '.9em', flexShrink: 0, cursor: missing ? 'not-allowed' : 'pointer', padding: '.25em' }}
         onClick={(ev) => {
           ev.stopPropagation();
+          if (missing) return;
           onAddToBatch(path);
         }}
       />
@@ -564,9 +569,9 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
                 {sortableList.length === 0 && (
                   <div style={{ opacity: 0.7, fontSize: 12, padding: '.6em' }}>Drag files here or add them from the folder playlist.</div>
                 )}
-                {sortableList.map(({ batchFile: { path, name } }, index) => (
+                {sortableList.map(({ batchFile: { path, name, missing } }, index) => (
                   <div key={path} data-batch-row="true" data-path={path} onClickCapture={handleBatchFileClickCapture}>
-                    <BatchFile index={index} path={path} name={name} isSelected={selectedBatchFiles.includes(path)} isOpen={filePath === path} onSelect={onBatchFileSelect} onDelete={handleBatchFileDelete} />
+                    <BatchFile index={index} path={path} name={name} missing={missing === true} isSelected={selectedBatchFiles.includes(path)} isOpen={filePath === path} onSelect={onBatchFileSelect} onDelete={handleBatchFileDelete} />
                   </div>
                 ))}
               </div>
@@ -578,7 +583,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
                   <div style={{ padding: '.45em .65em', borderRadius: '.45em', background: 'var(--gray-5)', color: 'var(--gray-12)', border: '1px solid var(--gray-9)', boxShadow: '0 8px 18px rgba(0,0,0,.55)' }}>
                     Moving {selectedBatchFiles.length} files
                   </div>
-                ) : <BatchFile dragging index={sortableList.indexOf(draggingFile)} path={draggingFile.batchFile.path} name={draggingFile.batchFile.name} />
+                ) : <BatchFile dragging index={sortableList.indexOf(draggingFile)} path={draggingFile.batchFile.path} name={draggingFile.batchFile.name} missing={draggingFile.batchFile.missing === true} />
               ) : null}
             </DragOverlay>
           </DndContext>
@@ -589,12 +594,13 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
             {folderPlaylistFiles.length === 0 && (
               <div style={{ opacity: 0.7, fontSize: 12, padding: '.6em' }}>Open a video to scan its folder.</div>
             )}
-            {folderPlaylistFiles.map(({ path, name }, index) => (
+            {folderPlaylistFiles.map(({ path, name, missing }, index) => (
               <div key={path} data-folder-row="true" data-path={path} onContextMenu={(ev) => handleFolderContextMenu(ev, path)}>
                 <PlaylistFile
                   index={index}
                   path={path}
                   name={name}
+                  missing={missing === true}
                   isOpen={filePath === path}
                   isSelected={selectedFolderFiles.includes(path)}
                   selectedPathsForDrag={selectedFolderFiles}
