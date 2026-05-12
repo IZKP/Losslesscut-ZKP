@@ -325,6 +325,10 @@
         {
           "from": "ffmpeg/win32-${arch}/lib",
           "to": "."
+        },
+        {
+          "from": "icon-build/app.ico",
+          "to": "app.ico"
         }
       ],
       "icon": "icon-build/app.ico",

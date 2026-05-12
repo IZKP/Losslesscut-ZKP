@@ -26,6 +26,8 @@ export default function useLoading() {
     console.log('User clicked abort');
     abortFfmpegs(); // todo use abortcontroller for this also
     working?.abortController?.abort();
+    workingRef.current = false;
+    setWorkingState(undefined);
   }, [working?.abortController]);
 
   return {

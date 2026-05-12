@@ -12,6 +12,7 @@ import remote from '@electron/remote/main/index.js';
 import { stat } from 'node:fs/promises';
 import assert from 'node:assert';
 import timers from 'node:timers/promises';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import electronUnhandled from 'electron-unhandled';
@@ -38,6 +39,7 @@ import * as ffmpeg from './ffmpeg.js';
 import * as compatPlayer from './compatPlayer.js';
 import { downloadMediaUrl } from './ffmpeg.js';
 
+const windowsAppUserModelId = 'com.zkp.losslesscut';
 
 electronUnhandled({ showDialog: true, logger: (err) => logger.error('electron-unhandled', err) });
 
@@ -55,7 +57,7 @@ if (isWindows) {
   // in order to set the title on OS notifications on Windows, this needs to be set to app.name
   // https://github.com/mifi/lossless-cut/pull/2139
   // https://stackoverflow.com/a/65863174/6519037
-  app.setAppUserModelId(app.name);
+  app.setAppUserModelId(windowsAppUserModelId);
 }
 
 let filesToOpen: string[] = [];
@@ -122,9 +124,11 @@ function createWindow() {
   if (darkMode) nativeTheme.themeSource = 'dark';
 
   const savedBounds = getSavedBounds();
+  const icon = isWindows ? join(process.resourcesPath, 'app.ico') : undefined;
 
   mainWindow = new BrowserWindow({
     ...savedBounds.options,
+    ...(icon != null ? { icon } : {}),
     darkTheme: true,
     webPreferences: {
       contextIsolation: false,

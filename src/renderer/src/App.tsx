@@ -121,8 +121,8 @@ import mainApi from './mainApi.js';
 
 const electron = window.require('electron');
 const electronRemote = window.require('@electron/remote');
-const { lstat, readdir, mkdir, writeFile } = window.require('fs/promises');
-const { parse: parsePath, join: pathJoin, basename, dirname } = window.require('path');
+const { lstat, readdir, mkdir, writeFile, copyFile, rm } = window.require('fs/promises');
+const { parse: parsePath, join: pathJoin, basename, dirname, extname } = window.require('path');
 
 const { hasDisabledNetworking, pathToFileURL, lossyMode, configStore } = window.require('@electron/remote').require('./index.js');
 
@@ -617,8 +617,10 @@ function App() {
   const [batchFiles, setBatchFiles] = useState<BatchFile[]>([]);
   const [selectedBatchFiles, setSelectedBatchFiles] = useState<string[]>([]);
   const [folderPlaylistFiles, setFolderPlaylistFiles] = useState<BatchFile[]>([]);
-  const [mediaFileTemporarilyReleased, setMediaFileTemporarilyReleased] = useState(false);
-  const mediaReleaseTimeRef = useRef<number>();
+  const [playbackCopy, setPlaybackCopy] = useState<{ sourcePath: string, path: string }>();
+  const playbackCopyPendingRef = useRef(false);
+  const playbackCopyRestoreRef = useRef<{ path: string, time: number, capturedAt: number, wasPlaying: boolean, playbackRate: number, waitingForCanPlay?: boolean }>();
+  const refreshingExternalFileAvailabilityRef = useRef(false);
 
   const allUserSettings = useUserSettingsRoot();
   const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion } = allUserSettings.settings;
@@ -1106,14 +1108,17 @@ function App() {
 
   const waveformMode = forceBigWaveform ? 'big-waveform' : waveformModePreference;
 
+  const currentPlaybackCopyPath = playbackCopy != null && playbackCopy.sourcePath === filePath ? playbackCopy.path : undefined;
+  const playbackMediaFilePath = currentPlaybackCopyPath || filePath;
+  const backgroundMediaFilePath = playbackMediaFilePath;
   const waveformEnabled = hasAudio && waveformMode != null;
   const bigWaveformEnabled = waveformEnabled && waveformMode === 'big-waveform';
   const showThumbnails = thumbnailsEnabled && hasVideo;
 
-  const { thumbnailsSorted, setThumbnails } = useThumbnails({ filePath, zoomedDuration, zoomWindowStartTime, showThumbnails });
+  const { thumbnailsSorted, setThumbnails } = useThumbnails({ filePath: backgroundMediaFilePath, zoomedDuration, zoomWindowStartTime, showThumbnails });
 
-  const { neighbouringKeyFrames, findNearestKeyFrameTime, keyframeByNumber, readAllKeyframes } = useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream: activeVideoStream, detectedFps, ffmpegExtractWindow, maxKeyframes, currentCutSegOrWholeTimeline, setWorking, setMaxKeyframes, handleError });
-  const { waveforms, overviewWaveform, renderOverviewWaveform } = useWaveform({ filePath, relevantTime, waveformEnabled, audioStream: activeAudioStreams[0], ffmpegExtractWindow, fileDuration });
+  const { neighbouringKeyFrames, findNearestKeyFrameTime, keyframeByNumber, readAllKeyframes } = useKeyframes({ keyframesEnabled, filePath: backgroundMediaFilePath, commandedTime, videoStream: activeVideoStream, detectedFps, ffmpegExtractWindow, maxKeyframes, currentCutSegOrWholeTimeline, setWorking, setMaxKeyframes, handleError });
+  const { waveforms, overviewWaveform, renderOverviewWaveform } = useWaveform({ filePath: backgroundMediaFilePath, relevantTime, waveformEnabled, audioStream: activeAudioStreams[0], ffmpegExtractWindow, fileDuration });
 
   const currentFrame = useMemo(() => {
     const frameNum = getFrameCount(commandedTime);
@@ -1356,10 +1361,10 @@ function App() {
   const shouldShowPlaybackStreamSelector = videoStreams.length > 0 || audioStreams.length > 0 || (subtitleStreams.length > 0 && !compatPlayerEnabled);
 
   const usingPreviewFile = !!previewFilePath;
-  const effectiveFilePath = previewFilePath || filePath;
+  const playbackFilePath = previewFilePath || playbackMediaFilePath;
   const fileUri = useMemo(() => {
-    if (!effectiveFilePath || mediaFileTemporarilyReleased) return ''; // Setting video src="" prevents memory leak in chromium
-    const uri = pathToFileURL(effectiveFilePath).href;
+    if (!playbackFilePath) return ''; // Setting video src="" prevents memory leak in chromium
+    const uri = pathToFileURL(playbackFilePath).href;
     // https://github.com/mifi/lossless-cut/issues/1674
     if (cacheBuster !== 0) {
       const qs = new URLSearchParams();
@@ -1367,7 +1372,62 @@ function App() {
       return `${uri}?${qs.toString()}`;
     }
     return uri;
-  }, [cacheBuster, effectiveFilePath, mediaFileTemporarilyReleased]);
+  }, [cacheBuster, playbackFilePath]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let tempPath: string | undefined;
+
+    setPlaybackCopy(undefined);
+    playbackCopyPendingRef.current = filePath != null;
+
+    if (filePath == null) {
+      playbackCopyPendingRef.current = false;
+      return undefined;
+    }
+
+    (async () => {
+      try {
+        const tempDir = pathJoin(electronRemote.app.getPath('temp'), 'LosslessCut-ZKP-playback-cache');
+        await mkdir(tempDir, { recursive: true });
+        tempPath = pathJoin(tempDir, `${Date.now()}-${Math.random().toString(36).slice(2)}${extname(filePath)}`);
+        await copyFile(filePath, tempPath);
+
+        if (cancelled) {
+          await rm(tempPath, { force: true });
+          return;
+        }
+
+        const video = videoRef.current;
+        const restoreTime = video != null && Number.isFinite(video.currentTime) ? video.currentTime : commandedTimeRef.current;
+        playbackCopyRestoreRef.current = {
+          path: tempPath,
+          time: restoreTime,
+          capturedAt: performance.now(),
+          wasPlaying: video != null ? !video.paused && !video.ended : playingRef.current,
+          playbackRate,
+        };
+
+        setPlaybackCopy({ sourcePath: filePath, path: tempPath });
+      } catch (err) {
+        console.error('Failed to create temporary playback copy', err);
+        if (!cancelled) setPlaybackCopy(undefined);
+      } finally {
+        if (!cancelled) {
+          playbackCopyPendingRef.current = false;
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      playbackCopyPendingRef.current = false;
+      playbackCopyRestoreRef.current = undefined;
+      if (tempPath != null) {
+        void rm(tempPath, { force: true }).catch((err) => console.error('Failed to remove temporary playback copy', err));
+      }
+    };
+  }, [commandedTimeRef, filePath, playbackRate, playingRef, videoRef]);
 
   const resetState = useCallback(() => {
     console.log('State reset');
@@ -1376,8 +1436,9 @@ function App() {
     video!.currentTime = 0;
     setTimeout(() => play(), 250);
     setPlaybackRate(Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
-    setMediaFileTemporarilyReleased(false);
-    mediaReleaseTimeRef.current = undefined;
+    setPlaybackCopy(undefined);
+    playbackCopyPendingRef.current = false;
+    playbackCopyRestoreRef.current = undefined;
 
     // setWorking();
     setPreviewFilePath(undefined);
@@ -2302,99 +2363,77 @@ function App() {
       if (err instanceof DirectoryAccessDeclinedError) return;
       resetState();
       throw err;
+    } finally {
+      setWorking(undefined);
     }
   }, [storeProjectInWorkingDir, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
 
-  const releaseCurrentMediaFileHandle = useCallback(() => {
-    if (filePath == null || workingRef.current) return;
+  const refreshExternalFileAvailability = useCallback(async ({ handleCurrentFile = false }: { handleCurrentFile?: boolean } = {}) => {
+    if (refreshingExternalFileAvailabilityRef.current) return;
+    refreshingExternalFileAvailabilityRef.current = true;
 
-    const video = videoRef.current;
-    if (video != null) {
-      if (Number.isFinite(video.currentTime)) {
-        mediaReleaseTimeRef.current = video.currentTime;
-        setCommandedTime(video.currentTime);
+    try {
+      const pathsToCheck = [
+        ...batchFiles.map((batchFile) => batchFile.path),
+        ...folderPlaylistFiles.map((folderPlaylistFile) => folderPlaylistFile.path),
+        ...(filePath != null ? [filePath] : []),
+      ];
+
+      if (pathsToCheck.length === 0) {
+        return;
       }
 
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
+      const availability = await getPathAvailability(pathsToCheck);
+
+      setBatchFiles((existingBatchFiles) => existingBatchFiles.map((batchFile) => ({
+        ...batchFile,
+        missing: availability.get(batchFile.path) === false,
+      })));
+
+      setFolderPlaylistFiles((existingFolderPlaylistFiles) => existingFolderPlaylistFiles.map((folderPlaylistFile) => ({
+        ...folderPlaylistFile,
+        missing: availability.get(folderPlaylistFile.path) === false,
+      })));
+
+      if (!handleCurrentFile || filePath == null || availability.get(filePath) !== false) {
+        return;
+      }
+
+      const currentFolderIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === filePath);
+      const nextFolderPlaylistFile = currentFolderIndex !== -1
+        ? (
+          folderPlaylistFiles.slice(currentFolderIndex + 1).find((folderPlaylistFile) => availability.get(folderPlaylistFile.path) !== false)
+          ?? [...folderPlaylistFiles.slice(0, currentFolderIndex)].reverse().find((folderPlaylistFile) => availability.get(folderPlaylistFile.path) !== false)
+        )
+        : undefined;
+
+      if (nextFolderPlaylistFile != null) {
+        await loadMedia({ filePath: nextFolderPlaylistFile.path });
+      } else {
+        resetState();
+        clearSegments();
+      }
+    } finally {
+      refreshingExternalFileAvailabilityRef.current = false;
+      setWorking(undefined);
     }
-
-    setPlaying(false);
-    playingRef.current = false;
-    setMediaFileTemporarilyReleased(true);
-  }, [filePath, playingRef, setCommandedTime, setPlaying, videoRef, workingRef]);
-
-  const refreshExternalFileAvailability = useCallback(async ({ handleCurrentFile = false }: { handleCurrentFile?: boolean } = {}) => {
-    const pathsToCheck = [
-      ...batchFiles.map((batchFile) => batchFile.path),
-      ...folderPlaylistFiles.map((folderPlaylistFile) => folderPlaylistFile.path),
-      ...(filePath != null ? [filePath] : []),
-    ];
-
-    if (pathsToCheck.length === 0) {
-      if (handleCurrentFile) setMediaFileTemporarilyReleased(false);
-      return;
-    }
-
-    const availability = await getPathAvailability(pathsToCheck);
-
-    setBatchFiles((existingBatchFiles) => existingBatchFiles.map((batchFile) => ({
-      ...batchFile,
-      missing: availability.get(batchFile.path) === false,
-    })));
-
-    setFolderPlaylistFiles((existingFolderPlaylistFiles) => existingFolderPlaylistFiles.map((folderPlaylistFile) => ({
-      ...folderPlaylistFile,
-      missing: availability.get(folderPlaylistFile.path) === false,
-    })));
-
-    if (!handleCurrentFile || filePath == null || availability.get(filePath) !== false) {
-      if (handleCurrentFile) setMediaFileTemporarilyReleased(false);
-      return;
-    }
-
-    const currentFolderIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === filePath);
-    const nextFolderPlaylistFile = currentFolderIndex !== -1
-      ? (
-        folderPlaylistFiles.slice(currentFolderIndex + 1).find((folderPlaylistFile) => availability.get(folderPlaylistFile.path) !== false)
-        ?? [...folderPlaylistFiles.slice(0, currentFolderIndex)].reverse().find((folderPlaylistFile) => availability.get(folderPlaylistFile.path) !== false)
-      )
-      : undefined;
-
-    setMediaFileTemporarilyReleased(false);
-
-    if (nextFolderPlaylistFile != null) {
-      await loadMedia({ filePath: nextFolderPlaylistFile.path });
-    } else {
-      resetState();
-      clearSegments();
-    }
-  }, [batchFiles, clearSegments, filePath, folderPlaylistFiles, loadMedia, resetState]);
+  }, [batchFiles, clearSegments, filePath, folderPlaylistFiles, loadMedia, resetState, setWorking]);
 
   useEffect(() => {
-    const handleWindowBlur = () => {
-      releaseCurrentMediaFileHandle();
-    };
-
     const handleWindowFocus = () => {
-      void refreshExternalFileAvailability({ handleCurrentFile: mediaFileTemporarilyReleased });
+      void refreshExternalFileAvailability({ handleCurrentFile: true });
     };
 
-    window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('focus', handleWindowFocus);
 
     const currentWindow = electronRemote.getCurrentWindow();
-    currentWindow.on('blur', handleWindowBlur);
     currentWindow.on('focus', handleWindowFocus);
 
     return () => {
-      window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('focus', handleWindowFocus);
-      currentWindow.off('blur', handleWindowBlur);
       currentWindow.off('focus', handleWindowFocus);
     };
-  }, [mediaFileTemporarilyReleased, refreshExternalFileAvailability, releaseCurrentMediaFileHandle]);
+  }, [refreshExternalFileAvailability]);
 
   const toggleLastCommands = useCallback(() => setLastCommandsVisible((val) => !val), []);
   const toggleSettings = useCallback(() => setSettingsVisible((val) => !val), []);
@@ -2518,16 +2557,33 @@ function App() {
 
     videoRef.current.playbackRate = playbackRate;
 
-    if (mediaReleaseTimeRef.current != null) {
-      videoRef.current.currentTime = mediaReleaseTimeRef.current;
-      mediaReleaseTimeRef.current = undefined;
+    const playbackCopyRestore = playbackCopyRestoreRef.current;
+    if (playbackCopyRestore != null && playbackFilePath === playbackCopyRestore.path) {
+      if (Number.isFinite(playbackCopyRestore.time)) {
+        const elapsedSeconds = playbackCopyRestore.wasPlaying ? (performance.now() - playbackCopyRestore.capturedAt) / 1000 : 0;
+        const restoreTime = Math.min(playbackCopyRestore.time + elapsedSeconds, Math.max(videoRef.current.duration - 0.05, 0));
+        videoRef.current.currentTime = restoreTime;
+        setCommandedTime(restoreTime);
+      }
+
+      videoRef.current.playbackRate = playbackCopyRestore.playbackRate;
+      playbackCopyRestoreRef.current = { ...playbackCopyRestore, waitingForCanPlay: playbackCopyRestore.wasPlaying };
+      if (!playbackCopyRestore.wasPlaying) playbackCopyRestoreRef.current = undefined;
     }
 
     if (autoPlayNextFileRef.current) {
       autoPlayNextFileRef.current = false;
       videoRef.current.play().catch(console.error);
     }
-  }, [playbackRate, videoRef]);
+  }, [playbackFilePath, playbackRate, setCommandedTime, videoRef]);
+
+  const handleVideoCanPlay = useCallback(() => {
+    const playbackCopyRestore = playbackCopyRestoreRef.current;
+    if (playbackCopyRestore == null || playbackFilePath !== playbackCopyRestore.path || !playbackCopyRestore.waitingForCanPlay) return;
+
+    playbackCopyRestoreRef.current = undefined;
+    videoRef.current?.play().catch(console.error);
+  }, [playbackFilePath, videoRef]);
 
   const handleVideoEnded = useCallback(async () => {
     if (!filePath || folderPlaylistFiles.length < 2) return;
@@ -3116,6 +3172,7 @@ function App() {
   const onVideoError = useCallback(async () => {
     const error = videoRef.current?.error;
     if (!error) return;
+    if (playbackCopyPendingRef.current) return;
     if (!fileUri) return; // Probably MEDIA_ELEMENT_ERROR: Empty src attribute
 
     console.error('onVideoError', error.message, error.code);
@@ -3510,6 +3567,7 @@ function App() {
                       onAbort={onVideoAbort}
                       onDurationChange={onDurationChange}
                       onLoadedMetadata={handleVideoLoadedMetadata}
+                      onCanPlay={handleVideoCanPlay}
                       onEnded={handleVideoEnded}
                       onTimeUpdate={onTimeUpdate}
                       onError={onVideoError}
@@ -3521,7 +3579,7 @@ function App() {
                       {renderSubtitles()}
                     </video>
 
-                    {filePath != null && compatPlayerEnabled && !mediaFileTemporarilyReleased && <MediaSourcePlayer rotate={effectiveRotation} filePath={filePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} />}
+                    {playbackFilePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={playbackFilePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} />}
                   </div>
 
                   {codDeathScanRunning && (
