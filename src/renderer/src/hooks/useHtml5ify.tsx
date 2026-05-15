@@ -223,5 +223,5 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     await html5ifyAndLoad(cod, fp, getConvertToSupportedFormat(speed), hv, ha);
   }, [enableAutoHtml5ify, setWorking, html5ifyAndLoad, getConvertToSupportedFormat]);
 
-  return { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoadWithPreferences };
+  return { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoad, html5ifyAndLoadWithPreferences };
 }

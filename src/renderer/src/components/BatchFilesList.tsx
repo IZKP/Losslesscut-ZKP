@@ -84,7 +84,7 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, missing, selected
   );
 }
 
-function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, width, batchFiles, setBatchFiles, onBatchFileSelect, batchListRemoveFile, closeBatch, onMergeFilesClick, onBatchConvertToSupportedFormatClick, onDrop, folderPlaylistFiles, onFolderPlaylistFileSelect, addFolderPlaylistFileToBatch, onDeleteFolderPlaylistFiles }: {
+function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, width, batchFiles, setBatchFiles, onBatchFileSelect, batchListRemoveFile, closeBatch, onMergeFilesClick, onBatchConvertToSupportedFormatClick, onDrop, folderPlaylistFiles, onFolderPlaylistFileSelect, addFolderPlaylistFileToBatch, onDeleteFolderPlaylistFiles, onRenameFile }: {
   selectedBatchFiles: string[],
   setSelectedBatchFiles: Dispatch<SetStateAction<string[]>>,
   filePath: string | undefined,
@@ -101,6 +101,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   onFolderPlaylistFileSelect: (path: string) => void,
   addFolderPlaylistFileToBatch: (path: string) => void,
   onDeleteFolderPlaylistFiles: (paths: string[]) => void,
+  onRenameFile: (path: string) => void,
 }) {
   const { t } = useTranslation();
   const { springAnimation, simpleMode } = useUserSettings();
@@ -394,6 +395,12 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
     lastSelectedFolderPathRef.current = path;
     remote.Menu.buildFromTemplate([
       {
+        label: 'Rename',
+        enabled: count === 1,
+        click: () => onRenameFile(path),
+      },
+      { type: 'separator' },
+      {
         label: count > 1 ? `Move ${count} files to Recycle Bin` : 'Move to Recycle Bin',
         click: () => deleteFolderSelection(paths),
       },
@@ -403,7 +410,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
         click: () => addFolderPlaylistFilesToBatch(paths),
       },
     ]).popup({ window: remote.getCurrentWindow() });
-  }, [addFolderPlaylistFilesToBatch, deleteFolderSelection, selectedFolderFiles]);
+  }, [addFolderPlaylistFilesToBatch, deleteFolderSelection, onRenameFile, selectedFolderFiles]);
 
   const SortIcon = sortDesc ? FaSortAlphaDown : FaSortAlphaUp;
 
@@ -571,7 +578,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
                 )}
                 {sortableList.map(({ batchFile: { path, name, missing } }, index) => (
                   <div key={path} data-batch-row="true" data-path={path} onClickCapture={handleBatchFileClickCapture}>
-                    <BatchFile index={index} path={path} name={name} missing={missing === true} isSelected={selectedBatchFiles.includes(path)} isOpen={filePath === path} onSelect={onBatchFileSelect} onDelete={handleBatchFileDelete} />
+                    <BatchFile index={index} path={path} name={name} missing={missing === true} isSelected={selectedBatchFiles.includes(path)} isOpen={filePath === path} onSelect={onBatchFileSelect} onDelete={handleBatchFileDelete} onRename={onRenameFile} />
                   </div>
                 ))}
               </div>

@@ -305,13 +305,14 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   processChunk();
 }
 
-function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality }: {
+function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed }: {
   rotate: number | undefined,
   filePath: string,
   videoStream: FFprobeStream | undefined,
   audioStreams: FFprobeStream[],
   masterVideoRef: RefObject<HTMLVideoElement>,
   mediaSourceQuality: number,
+  onPreviewFailed?: (() => void) | undefined,
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -334,11 +335,25 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
     const canvas = canvasRef.current;
     invariant(canvas != null);
 
-    let abortController: AbortController;
+    let abortController: AbortController | undefined;
     let startDebounced: () => void;
+    let startupTimeout: NodeJS.Timeout | undefined;
+    let failed = false;
+
+    const failPreview = () => {
+      if (failed) return;
+      failed = true;
+      abortController?.abort();
+      onPreviewFailed?.();
+    };
 
     const start = async () => {
       abortController = new AbortController();
+      if (startupTimeout != null) clearTimeout(startupTimeout);
+      startupTimeout = setTimeout(() => {
+        console.warn('FFmpeg-assisted playback did not become ready in time');
+        failPreview();
+      }, 15000);
 
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
@@ -372,11 +387,12 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
           fps,
           rotate,
           onCanPlay: () => {
+            if (startupTimeout != null) clearTimeout(startupTimeout);
             setLoading(false);
             setShowCanvas(false);
           },
           onResetNeeded: () => {
-            abortController.abort();
+            abortController?.abort();
             startDebounced();
           },
           onWaiting: () => {
@@ -384,7 +400,9 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
           },
         });
       } catch (err) {
+        if (startupTimeout != null) clearTimeout(startupTimeout);
         console.error('Preview failed', err);
+        failPreview();
       }
     };
 
@@ -392,9 +410,12 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
 
     startDebounced();
 
-    return () => abortController.abort();
+    return () => {
+      if (startupTimeout != null) clearTimeout(startupTimeout);
+      abortController?.abort();
+    };
     // Important that we also have eventId in the deps, so that we can restart the preview when the eventId changes
-  }, [audioStreamIndexes, filePath, masterVideoRef, mediaSourceQuality, rotate, videoStream]);
+  }, [audioStreamIndexes, filePath, masterVideoRef, mediaSourceQuality, onPreviewFailed, rotate, videoStream]);
 
   const onFocus = useCallback<FocusEventHandler<HTMLVideoElement>>((e) => {
     // prevent video element from stealing focus in fullscreen mode https://github.com/mifi/lossless-cut/issues/543#issuecomment-1868167775

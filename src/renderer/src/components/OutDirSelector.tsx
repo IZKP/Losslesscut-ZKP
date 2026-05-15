@@ -2,6 +2,7 @@ import type { ChangeEventHandler, CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCallback, useMemo } from 'react';
 import { nanoid } from 'nanoid';
+import type { SavedOutputFolder } from '../../../common/types';
 
 import useUserSettings from '../hooks/useUserSettings';
 import Select from './Select';
@@ -43,6 +44,21 @@ function formatPathOption(path: string) {
 
   if (lastFourParts.length === 4 && lastFourLabel.length <= 58) return lastFourLabel;
   return lastThreeParts.join('\\');
+}
+
+function moveArrayItem<T>(items: T[], fromIndex: number, toIndex: number) {
+  const nextItems = [...items];
+  const [item] = nextItems.splice(fromIndex, 1);
+  if (item == null) return items;
+  nextItems.splice(toIndex, 0, item);
+  return nextItems;
+}
+
+function groupNames(items: SavedOutputFolder[]) {
+  return items.reduce<string[]>((groups, item) => {
+    const group = item.group || defaultSavedGroup;
+    return groups.includes(group) ? groups : [...groups, group];
+  }, []);
 }
 
 export default function OutDirSelector({ outputDir, style }: { outputDir: string | undefined, style?: CSSProperties }) {
@@ -93,16 +109,23 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
     const trimmedGroup = group.trim() || defaultSavedGroup;
 
     setSavedCustomOutDirs((oldItems) => {
-      const withoutPath = oldItems.filter((item) => item.path !== activeOutDir);
+      const updatedItem = {
+        id: existing?.id ?? nanoid(),
+        label: trimmedLabel,
+        group: trimmedGroup,
+        path: activeOutDir,
+        updatedAt: Date.now(),
+      };
+
+      if (existing != null) {
+        return oldItems.map((item) => (item.path === activeOutDir ? updatedItem : item));
+      }
+
       return [
         {
-          id: existing?.id ?? nanoid(),
-          label: trimmedLabel,
-          group: trimmedGroup,
-          path: activeOutDir,
-          updatedAt: Date.now(),
+          ...updatedItem,
         },
-        ...withoutPath,
+        ...oldItems,
       ];
     });
   }, [activeOutDir, savedCustomOutDirs, setSavedCustomOutDirs, t]);
@@ -135,18 +158,51 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
       groups.set(group, [...(groups.get(group) ?? []), item]);
     });
 
-    return [...groups.entries()]
-      .sort(([groupA], [groupB]) => groupA.localeCompare(groupB))
-      .map(([group, items]) => ({
-        group,
-        items: [...items].sort((itemA, itemB) => itemA.label.localeCompare(itemB.label)),
-      }));
+    return [...groups.entries()].map(([group, items]) => ({ group, items }));
   }, [savedCustomOutDirs]);
 
   const activeSavedOutDir = useMemo(() => (
     activeOutDir != null ? savedCustomOutDirs.find((item) => item.path === activeOutDir) : undefined
   ), [activeOutDir, savedCustomOutDirs]);
   const activeRecentOutDir = activeOutDir != null && history.includes(activeOutDir);
+
+  const activeGroupNames = useMemo(() => groupNames(savedCustomOutDirs), [savedCustomOutDirs]);
+  const activeGroupIndex = activeSavedOutDir != null ? activeGroupNames.indexOf(activeSavedOutDir.group || defaultSavedGroup) : -1;
+  const activeGroupItems = activeSavedOutDir != null ? savedCustomOutDirs.filter((item) => (item.group || defaultSavedGroup) === (activeSavedOutDir.group || defaultSavedGroup)) : [];
+  const activeFolderIndex = activeSavedOutDir != null ? activeGroupItems.findIndex((item) => item.id === activeSavedOutDir.id) : -1;
+
+  const moveActiveGroup = useCallback((direction: -1 | 1) => {
+    if (activeSavedOutDir == null) return;
+
+    const activeGroup = activeSavedOutDir.group || defaultSavedGroup;
+    setSavedCustomOutDirs((oldItems) => {
+      const groups = groupNames(oldItems);
+      const fromIndex = groups.indexOf(activeGroup);
+      const toIndex = fromIndex + direction;
+      if (fromIndex === -1 || toIndex < 0 || toIndex >= groups.length) return oldItems;
+
+      const orderedGroups = moveArrayItem(groups, fromIndex, toIndex);
+      return orderedGroups.flatMap((group) => oldItems.filter((item) => (item.group || defaultSavedGroup) === group));
+    });
+  }, [activeSavedOutDir, setSavedCustomOutDirs]);
+
+  const moveActiveFolder = useCallback((direction: -1 | 1) => {
+    if (activeSavedOutDir == null) return;
+
+    const activeGroup = activeSavedOutDir.group || defaultSavedGroup;
+    setSavedCustomOutDirs((oldItems) => {
+      const groupItemIndexes = oldItems
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => (item.group || defaultSavedGroup) === activeGroup);
+      const fromGroupIndex = groupItemIndexes.findIndex(({ item }) => item.id === activeSavedOutDir.id);
+      const toGroupIndex = fromGroupIndex + direction;
+      if (fromGroupIndex === -1 || toGroupIndex < 0 || toGroupIndex >= groupItemIndexes.length) return oldItems;
+
+      const fromIndex = groupItemIndexes[fromGroupIndex]!.index;
+      const toIndex = groupItemIndexes[toGroupIndex]!.index;
+      return moveArrayItem(oldItems, fromIndex, toIndex);
+    });
+  }, [activeSavedOutDir, setSavedCustomOutDirs]);
 
   return (
     <div style={{ width: '100%', minWidth: 220, maxWidth: 520, ...style }}>
@@ -164,7 +220,7 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
           {savedByGroup.map(({ group, items }) => (
             <optgroup key={group} label={group}>
               {items.map((item) => (
-                <option key={item.id} value={item.path}>{`${item.label} - ${formatPathOption(item.path)}`}</option>
+                <option key={item.id} value={item.path} title={item.path}>{item.label}</option>
               ))}
             </optgroup>
           ))}
@@ -196,9 +252,25 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
           </button>
         )}
       </div>
+      {activeSavedOutDir != null && (
+        <div style={{ marginTop: '.25em', display: 'flex', gap: '.25em', flexWrap: 'wrap' }}>
+          <button type="button" title={t('Move group up')} disabled={activeGroupIndex <= 0} onClick={() => moveActiveGroup(-1)} style={{ height: '1.7em' }}>
+            {t('Group Up')}
+          </button>
+          <button type="button" title={t('Move group down')} disabled={activeGroupIndex === -1 || activeGroupIndex >= activeGroupNames.length - 1} onClick={() => moveActiveGroup(1)} style={{ height: '1.7em' }}>
+            {t('Group Down')}
+          </button>
+          <button type="button" title={t('Move folder up within group')} disabled={activeFolderIndex <= 0} onClick={() => moveActiveFolder(-1)} style={{ height: '1.7em' }}>
+            {t('Folder Up')}
+          </button>
+          <button type="button" title={t('Move folder down within group')} disabled={activeFolderIndex === -1 || activeFolderIndex >= activeGroupItems.length - 1} onClick={() => moveActiveFolder(1)} style={{ height: '1.7em' }}>
+            {t('Folder Down')}
+          </button>
+        </div>
+      )}
       {activeOutDir != null && (
         <div title={activeOutDir} style={{ marginTop: '.25em', fontSize: '.78em', color: 'var(--gray-11)', direction: 'ltr', unicodeBidi: 'isolate', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {activeSavedOutDir != null ? `${activeSavedOutDir.group} / ${activeSavedOutDir.label}: ${activeOutDir}` : activeOutDir}
+          {activeSavedOutDir != null ? `${activeSavedOutDir.group} / ${activeSavedOutDir.label}` : activeOutDir}
         </div>
       )}
     </div>

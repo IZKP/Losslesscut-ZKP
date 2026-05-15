@@ -66,6 +66,7 @@ import {
   mapRecommendedDefaultFormat,
   getFfCommandLine,
   runFfmpeg,
+  getStreamFps,
 } from './ffmpeg';
 import { shouldCopyStreamByDefault, getAudioStreams, getRealVideoStreams, isAudioDefinitelyNotSupported, willPlayerProperlyHandleVideo, doesPlayerSupportHevcPlayback, getSubtitleStreams, enableVideoTrack, enableAudioTrack, canHtml5PlayerPlayStreams, isMatroska } from './util/streams';
 import { exportEdlFile, readEdlFile, loadLlcProject, askForEdlImport } from './edlStore';
@@ -121,7 +122,7 @@ import mainApi from './mainApi.js';
 
 const electron = window.require('electron');
 const electronRemote = window.require('@electron/remote');
-const { lstat, readdir, mkdir, writeFile, copyFile, rm } = window.require('fs/promises');
+const { lstat, readdir, mkdir, writeFile, copyFile, rm, rename: renameFsPath } = window.require('fs/promises');
 const { parse: parsePath, join: pathJoin, basename, dirname, extname } = window.require('path');
 
 const { hasDisabledNetworking, pathToFileURL, lossyMode, configStore } = window.require('@electron/remote').require('./index.js');
@@ -552,6 +553,25 @@ function clusterCodDeathCandidates(candidates: { time: number, score: number }[]
     .filter((time, index, times) => index === 0 || time - times[index - 1]! >= 8);
 }
 
+function shouldUseEncodedPreviewForHevc(stream: FFprobeStream | undefined) {
+  if (stream?.codec_type !== 'video' || stream.codec_name !== 'hevc') return false;
+
+  const width = stream.width ?? 0;
+  const height = stream.height ?? 0;
+  const pixels = width * height;
+  const fps = getStreamFps(stream) ?? 0;
+  const bitRate = Number(stream.bit_rate);
+  const level = stream.level ?? 0;
+  const isHvc1 = stream.codec_tag_string === 'hvc1';
+
+  return isHvc1 && (
+    pixels >= 2560 * 1440
+    || fps >= 50
+    || level >= 150
+    || (Number.isFinite(bitRate) && bitRate >= 35000000)
+  );
+}
+
 function App() {
   const { t } = useTranslation();
 
@@ -620,6 +640,7 @@ function App() {
   const [playbackCopy, setPlaybackCopy] = useState<{ sourcePath: string, path: string }>();
   const playbackCopyPendingRef = useRef(false);
   const playbackCopyRestoreRef = useRef<{ path: string, time: number, capturedAt: number, wasPlaying: boolean, playbackRate: number, waitingForCanPlay?: boolean }>();
+  const compatPreviewFallbackPathRef = useRef<string>();
   const refreshingExternalFileAvailabilityRef = useRef(false);
 
   const allUserSettings = useUserSettingsRoot();
@@ -637,8 +658,10 @@ function App() {
 
   const { working, setWorking, workingRef, abortWorking } = useLoading();
   const { videoRef, videoContainerRef, playbackRate, setPlaybackRate, outputPlaybackRate, setOutputPlaybackRate, commandedTime, seekAbs, playingRef, getRelevantTime, setPlaying, onSeeked, relevantTime, onStartPlaying, setCommandedTime, setOutputPlaybackRateState, commandedTimeRef, onStopPlaying, onVideoAbort, playerTime, setPlayerTime, playbackMode, setPlaybackMode, playbackModeRef, playing, play, pause, seekRel } = useVideo({ filePath });
+  const playbackRateRef = useRef(playbackRate);
 
   useEffect(() => {
+    playbackRateRef.current = playbackRate;
     if (Number.isFinite(playbackRate) && playbackRate > 0) {
       window.localStorage.setItem('llcRememberedPlaybackRate', String(playbackRate));
     }
@@ -937,6 +960,10 @@ function App() {
   const jumpCutEnd = useCallback(() => jumpSegEnd(currentSegIndexSafe), [currentSegIndexSafe, jumpSegEnd]);
   const jumpTimelineStart = useCallback(() => seekAbs(0), [seekAbs]);
   const jumpTimelineEnd = useCallback(() => seekAbs(fileDuration), [fileDuration, seekAbs]);
+  const jumpToEndAndPause = useCallback(() => {
+    pause();
+    seekAbs(fileDuration);
+  }, [fileDuration, pause, seekAbs]);
 
   // const getSafeCutTime = useCallback((cutTime, next) => ffmpeg.getSafeCutTime(neighbouringFrames, cutTime, next), [neighbouringFrames]);
 
@@ -1332,7 +1359,7 @@ function App() {
     concatFiles, html5ifyDummy, cutMultiple, concatCutSegments, html5ify, fixInvalidDuration, extractStreams, tryDeleteFiles,
   } = useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate: encBitrate, appendFfmpegCommandLog });
 
-  const { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoadWithPreferences } = useHtml5ify({
+  const { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoad, html5ifyAndLoadWithPreferences } = useHtml5ify({
     filePath, hasVideo, hasAudio, workingRef, setWorking, ensureWritableOutDir, customOutDir, batchFiles, enableAutoHtml5ify, setProgress, html5ify, html5ifyDummy, withErrorHandling, showGenericDialog,
   });
 
@@ -1358,10 +1385,26 @@ function App() {
     if (compatPlayerEnabled) setHideCompatPlayer(false);
   }, [compatPlayerEnabled]);
 
+  const handleCompatPreviewFailed = useCallback(async () => {
+    if (filePath == null || !usingDummyVideo || workingRef.current || compatPreviewFallbackPathRef.current === filePath) return;
+
+    compatPreviewFallbackPathRef.current = filePath;
+
+    try {
+      setWorking({ text: i18n.t('Creating compatible preview') });
+      await withErrorHandling(async () => {
+        await html5ifyAndLoad(customOutDir, filePath, hasAudio ? 'slow-audio' : 'slow', hasVideo, hasAudio);
+      }, i18n.t('Failed to create compatible preview. Try converting to supported format manually.'));
+    } finally {
+      setWorking(undefined);
+    }
+  }, [customOutDir, filePath, hasAudio, hasVideo, html5ifyAndLoad, setWorking, usingDummyVideo, withErrorHandling, workingRef]);
+
   const shouldShowPlaybackStreamSelector = videoStreams.length > 0 || audioStreams.length > 0 || (subtitleStreams.length > 0 && !compatPlayerEnabled);
 
   const usingPreviewFile = !!previewFilePath;
   const playbackFilePath = previewFilePath || playbackMediaFilePath;
+  const pendingPlaybackCopyPath = !usingPreviewFile && playbackCopy == null ? playbackCopyRestoreRef.current?.path : undefined;
   const fileUri = useMemo(() => {
     if (!playbackFilePath) return ''; // Setting video src="" prevents memory leak in chromium
     const uri = pathToFileURL(playbackFilePath).href;
@@ -1405,10 +1448,12 @@ function App() {
           time: restoreTime,
           capturedAt: performance.now(),
           wasPlaying: video != null ? !video.paused && !video.ended : playingRef.current,
-          playbackRate,
+          playbackRate: playbackRateRef.current,
         };
 
-        setPlaybackCopy({ sourcePath: filePath, path: tempPath });
+        if (video == null || video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+          setPlaybackCopy({ sourcePath: filePath, path: tempPath });
+        }
       } catch (err) {
         console.error('Failed to create temporary playback copy', err);
         if (!cancelled) setPlaybackCopy(undefined);
@@ -1427,7 +1472,7 @@ function App() {
         void rm(tempPath, { force: true }).catch((err) => console.error('Failed to remove temporary playback copy', err));
       }
     };
-  }, [commandedTimeRef, filePath, playbackRate, playingRef, videoRef]);
+  }, [commandedTimeRef, filePath, playbackRateRef, playingRef, videoRef]);
 
   const resetState = useCallback(() => {
     console.log('State reset');
@@ -1522,9 +1567,16 @@ function App() {
   const togglePlay = useCallback(({ resetPlaybackRate, requestPlaybackMode }: { resetPlaybackRate?: boolean, requestPlaybackMode?: PlaybackMode } | undefined = {}) => {
     setPlaybackMode(requestPlaybackMode);
 
-    if (playingRef.current) {
+    const video = videoRef.current;
+    const videoIsActuallyPlaying = video != null && !video.paused && !video.ended;
+    if (playingRef.current && videoIsActuallyPlaying) {
       pause();
       return;
+    }
+
+    if (playingRef.current && !videoIsActuallyPlaying) {
+      playingRef.current = false;
+      setPlaying(false);
     }
 
     // If we are using a special playback mode, we might need to do more:
@@ -1548,7 +1600,7 @@ function App() {
       }
     }
     play(resetPlaybackRate);
-  }, [setPlaybackMode, playingRef, playbackModeRef, play, pause, selectedSegments, commandedTimeRef, currentCutSeg, cutSegments, setCurrentSegIndex, seekAbs]);
+  }, [setPlaybackMode, playingRef, videoRef, playbackModeRef, play, pause, selectedSegments, commandedTimeRef, currentCutSeg, cutSegments, setCurrentSegIndex, seekAbs, setPlaying]);
 
   const onTimeUpdate = useCallback<ReactEventHandler<HTMLVideoElement>>((e) => {
     const { currentTime } = e.currentTarget;
@@ -2184,16 +2236,15 @@ function App() {
 
   const userChangePlaybackRate = useCallback((dir: number, rateMultiplier?: number) => {
     const video = videoRef.current;
-    if (!playingRef.current) {
-      video!.play();
-    } else {
-      const customSmallStep = Number(window.localStorage.getItem('llcPlaybackRateSmallStep') ?? 0.02);
-      const newRate = rateMultiplier == null
-        ? adjustRateLinear(video!.playbackRate, dir, Number.isFinite(customSmallStep) && customSmallStep > 0 ? customSmallStep : 0.02)
-        : adjustRate(video!.playbackRate, dir, rateMultiplier);
-      setPlaybackRate(newRate);
-    }
-  }, [playingRef, setPlaybackRate, videoRef]);
+    if (video == null) return;
+
+    const customSmallStep = Number(window.localStorage.getItem('llcPlaybackRateSmallStep') ?? 0.02);
+    const newRate = rateMultiplier == null
+      ? adjustRateLinear(video.playbackRate, dir, Number.isFinite(customSmallStep) && customSmallStep > 0 ? customSmallStep : 0.02)
+      : adjustRate(video.playbackRate, dir, rateMultiplier);
+
+    setPlaybackRate(newRate);
+  }, [setPlaybackRate, videoRef]);
 
   const loadEdlFile = useCallback(async ({ path, type, append = false }: { path: string, type: EdlFileType, append?: boolean }) => {
     console.log('Loading EDL file', type, path, append);
@@ -2314,9 +2365,13 @@ function App() {
       }
 
       if (needsAutoHtml5ify) {
-        // Try to auto-html5ify if there are known issues with this file
-        // 'fastest' works with almost all video files
-        await html5ifyAndLoadWithPreferences(cod, fp, 'fastest', firstVideoStream != null, firstAudioStream != null);
+        if (shouldUseEncodedPreviewForHevc(firstVideoStream)) {
+          await html5ifyAndLoad(cod, fp, firstAudioStream != null ? 'slow-audio' : 'slow', firstVideoStream != null, firstAudioStream != null);
+        } else {
+          // Try to auto-html5ify if there are known issues with this file
+          // 'fastest' works with almost all video files
+          await html5ifyAndLoadWithPreferences(cod, fp, 'fastest', firstVideoStream != null, firstAudioStream != null);
+        }
       }
 
       // eslint-disable-next-line unicorn/prefer-ternary
@@ -2366,7 +2421,7 @@ function App() {
     } finally {
       setWorking(undefined);
     }
-  }, [storeProjectInWorkingDir, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
+  }, [storeProjectInWorkingDir, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoad, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
 
   const refreshExternalFileAvailability = useCallback(async ({ handleCurrentFile = false }: { handleCurrentFile?: boolean } = {}) => {
     if (refreshingExternalFileAvailabilityRef.current) return;
@@ -2527,6 +2582,28 @@ function App() {
     if (alsoOpen) batchOpenSingleFile(newSelectedBatchFiles[0]);
   }, [batchFiles, batchOpenSingleFile, selectedBatchFiles]);
 
+  const openAdjacentFolderPlaylistFile = useCallback((direction: number) => {
+    if (filePath == null) return false;
+
+    const currentIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === filePath);
+    if (currentIndex === -1) return false;
+
+    const nextFile = direction > 0
+      ? folderPlaylistFiles.slice(currentIndex + 1).find((folderPlaylistFile) => !folderPlaylistFile.missing)
+      : [...folderPlaylistFiles.slice(0, currentIndex)].reverse().find((folderPlaylistFile) => !folderPlaylistFile.missing);
+
+    if (nextFile != null) batchOpenSingleFile(nextFile.path);
+    return true;
+  }, [batchOpenSingleFile, filePath, folderPlaylistFiles]);
+
+  const openAdjacentFile = useCallback((direction: number) => {
+    if (openAdjacentFolderPlaylistFile(direction)) return;
+    batchFileJump(direction, true);
+  }, [batchFileJump, openAdjacentFolderPlaylistFile]);
+
+  const openPreviousFile = useCallback(() => openAdjacentFile(-1), [openAdjacentFile]);
+  const openNextFile = useCallback(() => openAdjacentFile(1), [openAdjacentFile]);
+
   const batchOpenSelectedFile = useCallback(() => {
     const [firstSelectedBatchFile] = selectedBatchFiles;
     if (firstSelectedBatchFile == null) return;
@@ -2551,6 +2628,60 @@ function App() {
     });
     setSelectedBatchFiles([path]);
   }, [folderPlaylistFiles]);
+
+  const renameVideoFile = useCallback(async (oldPath: string) => {
+    if (workingRef.current) return;
+
+    const oldName = basename(oldPath);
+    const { value } = await getSwal().Swal.fire<string>({
+      title: i18n.t('Rename video'),
+      input: 'text',
+      inputValue: oldName,
+      showCancelButton: true,
+      confirmButtonText: i18n.t('Rename'),
+      inputValidator: (value) => {
+        const newName = value.trim();
+        if (newName.length === 0) return i18n.t('File name cannot be empty');
+        if (newName.includes('/') || newName.includes('\\')) return i18n.t('File name cannot contain path separators');
+        return undefined;
+      },
+    });
+
+    const newName = value?.trim();
+    if (newName == null || newName === '' || newName === oldName) return;
+
+    const newPath = pathJoin(dirname(oldPath), newName);
+
+    try {
+      try {
+        await lstat(newPath);
+        errorToast(i18n.t('A file with this name already exists'));
+        return;
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'ENOENT') throw err;
+      }
+
+      setWorking({ text: i18n.t('Renaming file') });
+      await renameFsPath(oldPath, newPath);
+
+      const updateRenamedFile = (batchFile: BatchFile) => (
+        batchFile.path === oldPath ? { ...batchFile, path: newPath, name: newName, missing: false } : batchFile
+      );
+
+      setBatchFiles((existingBatchFiles) => existingBatchFiles.map(updateRenamedFile));
+      setFolderPlaylistFiles((existingFolderPlaylistFiles) => existingFolderPlaylistFiles.map(updateRenamedFile));
+      setSelectedBatchFiles((existingSelection) => existingSelection.map((selectedPath) => (selectedPath === oldPath ? newPath : selectedPath)));
+
+      if (filePath === oldPath) {
+        await loadMedia({ filePath: newPath });
+      }
+    } catch (err) {
+      console.error('Failed to rename file', err);
+      errorToast(i18n.t('Unable to rename file'));
+    } finally {
+      setWorking(undefined);
+    }
+  }, [filePath, loadMedia, setWorking, workingRef]);
 
   const handleVideoLoadedMetadata = useCallback(() => {
     if (!videoRef.current) return;
@@ -2582,8 +2713,22 @@ function App() {
     if (playbackCopyRestore == null || playbackFilePath !== playbackCopyRestore.path || !playbackCopyRestore.waitingForCanPlay) return;
 
     playbackCopyRestoreRef.current = undefined;
-    videoRef.current?.play().catch(console.error);
-  }, [playbackFilePath, videoRef]);
+    videoRef.current?.play()
+      .then(() => {
+        playingRef.current = true;
+        setPlaying(true);
+      })
+      .catch(console.error);
+  }, [playbackFilePath, playingRef, setPlaying, videoRef]);
+
+  const handlePlaybackCopyPreloaded = useCallback(() => {
+    if (filePath == null || playbackCopy != null) return;
+
+    const playbackCopyRestore = playbackCopyRestoreRef.current;
+    if (playbackCopyRestore?.path == null) return;
+
+    setPlaybackCopy({ sourcePath: filePath, path: playbackCopyRestore.path });
+  }, [filePath, playbackCopy]);
 
   const handleVideoEnded = useCallback(async () => {
     if (!filePath || folderPlaylistFiles.length < 2) return;
@@ -3471,6 +3616,7 @@ function App() {
                       onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
                       addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
                       onDeleteFolderPlaylistFiles={deleteFolderPlaylistFiles}
+                      onRenameFile={renameVideoFile}
                     />
                 </div>
               )}
@@ -3542,6 +3688,7 @@ function App() {
                       onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
                       addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
                       onDeleteFolderPlaylistFiles={deleteFolderPlaylistFiles}
+                      onRenameFile={renameVideoFile}
                     />
                   )}
                 </AnimatePresence>
@@ -3579,7 +3726,18 @@ function App() {
                       {renderSubtitles()}
                     </video>
 
-                    {playbackFilePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={playbackFilePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} />}
+                    {playbackFilePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={playbackFilePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} onPreviewFailed={handleCompatPreviewFailed} />}
+
+                    {pendingPlaybackCopyPath != null && (
+                      <video
+                        aria-hidden
+                        muted
+                        preload="auto"
+                        src={pathToFileURL(pendingPlaybackCopyPath).href}
+                        onCanPlay={handlePlaybackCopyPreloaded}
+                        style={{ display: 'none' }}
+                      />
+                    )}
                   </div>
 
                   {codDeathScanRunning && (
@@ -3819,10 +3977,10 @@ function App() {
                   setCutStart={setCutStart}
                   setCutEnd={setCutEnd}
                   setCurrentSegIndex={setCurrentSegIndex}
-                  jumpCutEnd={jumpCutEnd}
                   jumpCutStart={jumpCutStart}
-                  jumpTimelineStart={jumpTimelineStart}
-                  jumpTimelineEnd={jumpTimelineEnd}
+                  openPreviousFile={openPreviousFile}
+                  openNextFile={openNextFile}
+                  jumpToEndAndPause={jumpToEndAndPause}
                   startTimeOffset={startTimeOffset}
                   setCutTime={setCutTime}
                   playing={playing}

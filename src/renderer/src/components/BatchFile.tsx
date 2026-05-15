@@ -7,8 +7,9 @@ import { CSS } from '@dnd-kit/utilities';
 
 import useContextMenu from '../hooks/useContextMenu';
 import { dangerColor, primaryColor, primaryTextColor } from '../colors';
+import type { ContextMenuTemplate } from '../types';
 
-function BatchFile({ path, index, isOpen, isSelected, missing, name, onSelect, onDelete, dragging }: {
+function BatchFile({ path, index, isOpen, isSelected, missing, name, onSelect, onDelete, onRename, dragging }: {
   path: string,
   index: number,
   isOpen?: boolean,
@@ -17,14 +18,17 @@ function BatchFile({ path, index, isOpen, isSelected, missing, name, onSelect, o
   name: string,
   onSelect?: (a: string) => void,
   onDelete?: (path: string, fromContextMenu?: boolean) => void,
+  onRename?: (path: string) => void,
   dragging?: boolean,
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   const { t } = useTranslation();
-  const contextMenuTemplate = useMemo(() => [
+  const contextMenuTemplate = useMemo<ContextMenuTemplate>(() => [
+    { label: t('Rename'), enabled: !missing, click: () => onRename?.(path) },
+    { type: 'separator' },
     { label: t('Remove'), click: () => onDelete?.(path, true) },
-  ], [t, onDelete, path]);
+  ], [missing, t, onDelete, onRename, path]);
 
   useContextMenu(ref, contextMenuTemplate);
 

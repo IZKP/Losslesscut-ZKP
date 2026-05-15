@@ -255,7 +255,7 @@ function BottomBar({
   captureSnapshot, onExportPress, segmentsToExport, hasVideo,
   seekAbs, currentSegIndexSafe, cutSegments, currentCutSeg, setCutStart, setCutEnd,
   setCurrentSegIndex,
-  jumpTimelineStart, jumpTimelineEnd, jumpCutEnd, jumpCutStart, startTimeOffset, setCutTime,
+  openPreviousFile, openNextFile, jumpToEndAndPause, jumpCutStart, startTimeOffset, setCutTime,
   playing, shortStep, togglePlay, toggleLoopSelectedSegments, hasAudio,
   keyframesEnabled, toggleShowKeyframes, seekClosestKeyframe, detectedFps, isFileOpened, selectedSegments,
   darkMode,
@@ -285,9 +285,9 @@ function BottomBar({
   setCutStart: () => void,
   setCutEnd: () => void,
   setCurrentSegIndex: Dispatch<SetStateAction<number>>,
-  jumpTimelineStart: () => void,
-  jumpTimelineEnd: () => void,
-  jumpCutEnd: () => void,
+  openPreviousFile: () => void,
+  openNextFile: () => void,
+  jumpToEndAndPause: () => void,
   jumpCutStart: () => void,
   startTimeOffset: number,
   setCutTime: (type: 'start' | 'end', v: number | undefined) => void,
@@ -389,12 +389,13 @@ function BottomBar({
     cursor: 'pointer',
     opacity: 1,
     lineHeight: 1,
+    pointerEvents: 'auto',
   }), [codDeathScanRunning]);
 
   const codAssistMarkersCount = codDeathMarkersCount + codFinalKillcamMarkersCount;
 
   const codAssistControls = !simpleMode && isFileOpened && hasVideo ? (
-    <div style={{ position: 'relative', zIndex: 2, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '.3em', height: '1.6em', marginTop: '.2em', marginBottom: '-.88em' }}>
+    <div style={{ position: 'relative', zIndex: 2, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '.3em', height: '1.6em', marginTop: '.2em', marginBottom: '-.88em', pointerEvents: 'none' }}>
       <button
         type="button"
         style={codAssistButtonStyle}
@@ -569,13 +570,13 @@ function BottomBar({
 
         {!simpleMode && (
           <>
-            <FaStepBackward
-              size={16}
-              style={{ flexShrink: 0 }}
-              title={t('Jump to start of video')}
-              role="button"
-              onClick={jumpTimelineStart}
-            />
+              <FaStepBackward
+                size={16}
+                style={{ flexShrink: 0 }}
+                title={t('Open previous file')}
+                role="button"
+                onClick={openPreviousFile}
+              />
 
             {renderJumpCutpointButton(-1)}
 
@@ -637,16 +638,16 @@ function BottomBar({
 
         {!simpleMode && (
           <>
-            <SegmentCutpointButton currentCutSeg={currentCutSeg} side="end" Icon={FaStepForward} onClick={jumpCutEnd} title={t('Jump to current segment\'s end time')} style={{ marginLeft: 5 }} />
+            <SegmentCutpointButton currentCutSeg={currentCutSeg} side="end" Icon={FaStepForward} onClick={jumpToEndAndPause} title={t('Jump to end of video and pause')} style={{ marginLeft: 5 }} />
 
             {renderJumpCutpointButton(1)}
 
             <FaStepForward
               size={16}
               style={{ flexShrink: 0 }}
-              title={t('Jump to end of video')}
+              title={t('Open next file')}
               role="button"
-              onClick={jumpTimelineEnd}
+              onClick={openNextFile}
             />
           </>
         )}

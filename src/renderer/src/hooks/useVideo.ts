@@ -20,7 +20,23 @@ export default ({ filePath }: { filePath: string | undefined }) => {
   const videoContainerRef = useRef<HTMLDivElement>(null);
 
   const setPlaybackRate = useCallback((rate: number) => {
-    if (videoRef.current) videoRef.current.playbackRate = rate;
+    const video = videoRef.current;
+    const shouldResume = video != null && !video.paused && !video.ended;
+    if (video != null) {
+      video.playbackRate = rate;
+      if (shouldResume) {
+        window.setTimeout(() => {
+          if (videoRef.current !== video || !video.paused || video.ended) return;
+          video.play().catch((err) => {
+            if (err instanceof Error && err.name === 'AbortError' && 'code' in err && err.code === 20) {
+              console.error(err);
+            } else {
+              showPlaybackFailedMessage();
+            }
+          });
+        }, 0);
+      }
+    }
     window.localStorage.setItem('llcRememberedPlaybackRate', String(rate));
     setPlaybackRateState(rate);
   }, []);
@@ -100,6 +116,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
   }, [onPlayingChange]);
 
   const onVideoAbort = useCallback(() => {
+    playingRef.current = false;
     setPlaying(false); // we want to preserve current time https://github.com/mifi/lossless-cut/issues/1674#issuecomment-1658937716
     setPlaybackMode(undefined);
   }, [setPlaybackMode]);
@@ -107,20 +124,36 @@ export default ({ filePath }: { filePath: string | undefined }) => {
   const onStartPlaying = useCallback(() => onPlayingChange(true), [onPlayingChange]);
 
   const pause = useCallback(() => {
-    if (!filePath || !playingRef.current) return;
-    videoRef.current?.pause();
+    if (!filePath) return;
+    const video = videoRef.current;
+    if (video == null || (video.paused && !playingRef.current)) return;
+    video.pause();
+    playingRef.current = false;
+    setPlaying(false);
   }, [filePath, playingRef, videoRef]);
 
-  const play = useCallback((resetPlaybackRate?: boolean) => {
-    if (!filePath || playingRef.current) return;
+  const setPlayingSynced = useCallback((val: boolean) => {
+    playingRef.current = val;
+    setPlaying(val);
+  }, []);
 
+  const play = useCallback((resetPlaybackRate?: boolean) => {
     const video = videoRef.current;
+    if (!filePath || video == null) return;
+    if (playingRef.current && !video.paused && !video.ended) return;
+    if (playingRef.current && (video.paused || video.ended)) {
+      playingRef.current = false;
+      setPlaying(false);
+    }
 
     // This was added to re-sync time if file gets reloaded #1674 - but I had to remove this because it broke loop-selected-segments https://github.com/mifi/lossless-cut/discussions/1785#discussioncomment-7852134
     // if (Math.abs(commandedTimeRef.current - video.currentTime) > 1) video.currentTime = commandedTimeRef.current;
 
     if (resetPlaybackRate) setPlaybackRate(outputPlaybackRate);
-    video?.play().catch((err) => {
+    video.play().then(() => {
+      playingRef.current = true;
+      setPlaying(true);
+    }).catch((err) => {
       if (err instanceof Error && err.name === 'AbortError' && 'code' in err && err.code === 20) { // Probably "DOMException: The play() request was interrupted by a call to pause()."
         console.error(err);
       } else {
@@ -141,7 +174,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
     setCommandedTime,
     commandedTimeRef,
     playing,
-    setPlaying,
+    setPlaying: setPlayingSynced,
     playingRef,
     onStopPlaying,
     onStartPlaying,
