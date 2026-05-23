@@ -36,6 +36,7 @@ export interface Config {
   customOutDir: string | undefined,
   recentCustomOutDirs: string[] | undefined,
   savedCustomOutDirs: SavedOutputFolder[] | undefined,
+  expandedOutputFolderGroups: string[] | undefined,
   keyframeCut: boolean,
   autoMerge: boolean,
   autoDeleteMergedSegments: boolean,

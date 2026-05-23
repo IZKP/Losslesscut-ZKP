@@ -102,6 +102,7 @@ const defaults: Config = {
   customOutDir: undefined,
   recentCustomOutDirs: undefined,
   savedCustomOutDirs: undefined,
+  expandedOutputFolderGroups: undefined,
   keyframeCut: true,
   autoMerge: false,
   autoDeleteMergedSegments: true,
