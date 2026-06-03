@@ -5,8 +5,8 @@ import { nanoid } from 'nanoid';
 import type { SavedOutputFolder } from '../../../common/types';
 
 import useUserSettings from '../hooks/useUserSettings';
-import { DirectoryAccessDeclinedError } from '../../errors';
 import getSwal, { errorToast } from '../swal';
+import { appendDiagnosticLog } from '../util';
 
 const defaultSavedGroup = 'General';
 const newGroupMagicValue = '__new_group__';
@@ -254,8 +254,23 @@ const folderDashStyle: CSSProperties = {
   background: 'var(--gray-10)',
 };
 
+const dragHandleStyle: CSSProperties = {
+  width: '1.35em',
+  height: '1.35em',
+  flex: '0 0 1.35em',
+  border: 0,
+  borderRadius: 4,
+  background: 'transparent',
+  color: 'var(--gray-10)',
+  font: 'inherit',
+  fontSize: '.78em',
+  lineHeight: 1,
+  padding: 0,
+  cursor: 'grab',
+};
+
 export default function OutDirSelector({ outputDir, style }: { outputDir: string | undefined, style?: CSSProperties }) {
-  const { customOutDir, setCustomOutDir, recentCustomOutDirs, setRecentCustomOutDirs, savedCustomOutDirs, setSavedCustomOutDirs, expandedOutputFolderGroups, setExpandedOutputFolderGroups, changeOutDir, ensureWritableOutDirWithFilePath } = useUserSettings();
+  const { customOutDir, setCustomOutDir, recentCustomOutDirs, setRecentCustomOutDirs, savedCustomOutDirs, setSavedCustomOutDirs, expandedOutputFolderGroups, setExpandedOutputFolderGroups, changeOutDir } = useUserSettings();
   const { t } = useTranslation();
   const activeOutDir = customOutDir ?? outputDir;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -268,14 +283,13 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
   const rootRef = useRef<HTMLDivElement>(null);
 
   const setOutputDir = useCallback(async (newOutDir: string | undefined) => {
-    try {
-      await ensureWritableOutDirWithFilePath({ outDir: newOutDir });
-      setCustomOutDir(newOutDir);
-    } catch (err) {
-      if (err instanceof DirectoryAccessDeclinedError) return;
-      throw err;
-    }
-  }, [ensureWritableOutDirWithFilePath, setCustomOutDir]);
+    const logDetails = { path: newOutDir };
+    void appendDiagnosticLog({ event: 'outDir.select.start', at: new Date().toISOString(), ...logDetails });
+
+    setCustomOutDir(newOutDir);
+    setMenuOpen(false);
+    void appendDiagnosticLog({ event: 'outDir.select.success', at: new Date().toISOString(), ...logDetails });
+  }, [setCustomOutDir]);
 
   const handleChooseDirectory = useCallback(async () => {
     await changeOutDir();
@@ -699,8 +713,6 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
                 }}
               >
                 <div
-                  draggable
-                  onDragStart={(event) => handleDragStart(event, { type: 'group', group })}
                   onDragOver={(event) => handleDragOver(event, { type: 'group', group })}
                   onDrop={(event) => handleDrop(event, { type: 'group', group })}
                   onDragEnd={handleDragEnd}
@@ -719,14 +731,25 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
                     padding: `.18em .35em .18em ${0.35 + depth * 1.15}em`,
                     color: groupHovered ? 'var(--gray-12)' : 'var(--gray-11)',
                     fontSize: '.76em',
-                    cursor: 'grab',
+                    cursor: 'default',
                     borderRadius: 5,
                     background: groupHovered ? 'var(--gray-5)' : 'transparent',
                     boxShadow: groupHovered ? 'inset 0 0 0 1px var(--gray-7)' : 'inset 0 0 0 1px transparent',
                     transform: groupPressed ? 'scale(.992)' : undefined,
                     transition: 'background-color 130ms ease, box-shadow 130ms ease, color 130ms ease, transform 90ms ease',
                   }}
-                >
+                  >
+                  <button
+                    type="button"
+                    draggable
+                    aria-label={t('Drag to reorder')}
+                    title={t('Drag to reorder')}
+                    onDragStart={(event) => handleDragStart(event, { type: 'group', group })}
+                    onClick={(event) => event.stopPropagation()}
+                    style={{ ...dragHandleStyle, background: groupHovered ? 'var(--gray-6)' : 'transparent' }}
+                  >
+                    ||
+                  </button>
                   <button
                     type="button"
                     aria-label={groupExpanded ? t('Collapse group') : t('Expand group')}
@@ -779,9 +802,7 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
                       {folderInsertBefore && <div style={folderDropIndicatorStyle} />}
                       <button
                         type="button"
-                        draggable
                         title={item.path}
-                        onDragStart={(event) => handleDragStart(event, { type: 'folder', id: item.id, group })}
                         onDragOver={(event) => handleDragOver(event, { type: 'folder', id: item.id, group })}
                         onDrop={(event) => handleDrop(event, { type: 'folder', id: item.id, group })}
                         onDragEnd={handleDragEnd}
@@ -802,10 +823,20 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
                           boxShadow: selected ? 'inset .18em 0 0 var(--orange-8), inset 0 0 0 1px var(--gray-8)' : (folderHovered ? 'inset 0 0 0 1px var(--gray-7)' : 'inset 0 0 0 1px transparent'),
                           opacity: folderDragging ? 0.55 : 1,
                           transform: folderPressed ? 'scale(.992)' : (folderInsertBefore ? 'translateY(1px)' : undefined),
-                          cursor: 'grab',
+                          cursor: 'pointer',
                           transition: 'background-color 130ms ease, box-shadow 130ms ease, transform 90ms ease, opacity 130ms ease',
                         }}
                       >
+                        <span
+                          draggable
+                          aria-label={t('Drag to reorder')}
+                          title={t('Drag to reorder')}
+                          onDragStart={(event) => handleDragStart(event, { type: 'folder', id: item.id, group })}
+                          onClick={(event) => event.stopPropagation()}
+                          style={{ ...dragHandleStyle, background: folderHovered ? 'var(--gray-6)' : 'transparent', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          ||
+                        </span>
                         <span aria-hidden style={treeGlyphStyle}><span style={folderDashStyle} /></span>
                         <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
                       </button>

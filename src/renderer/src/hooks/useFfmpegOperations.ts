@@ -28,6 +28,24 @@ export class OutputNotWritableError extends Error {
   }
 }
 
+export class OutputDirectoryUnavailableError extends Error {
+  constructor() {
+    super();
+    this.name = 'OutputDirectoryUnavailableError';
+  }
+}
+
+async function ensureOutputDirExists(outputDir: string) {
+  try {
+    await mkdir(outputDir, { recursive: true });
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      throw new OutputDirectoryUnavailableError();
+    }
+    throw err;
+  }
+}
+
 async function writeChaptersFfmetadata(outDir: string, chapters: Chapter[] | undefined) {
   if (!chapters || chapters.length === 0) return undefined;
 
@@ -71,11 +89,13 @@ async function tryDeleteFiles(paths: string[]) {
   return pMap(paths, (path) => unlinkWithRetry(path).catch((err) => console.error('Failed to delete', path, err)), { concurrency: 5 });
 }
 
-export async function maybeMkDeepOutDir({ outputDir, fileOutPath }: { outputDir: string, fileOutPath: string }) {
+export async function maybeMkDeepOutDir({ fileOutPath }: { outputDir: string, fileOutPath: string }) {
   // cutFileNames might contain slashes and therefore might have a subdir(tree) that we need to mkdir
   // https://github.com/mifi/lossless-cut/issues/1532
+  // Also create the selected output dir itself. Saved/custom folders can point to a directory
+  // that does not exist yet, and ffmpeg will fail if we leave that for it to create.
   const actualOutputDir = dirname(fileOutPath);
-  if (actualOutputDir !== outputDir) await mkdir(actualOutputDir, { recursive: true });
+  await mkdir(actualOutputDir, { recursive: true });
 }
 
 
@@ -521,6 +541,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     console.log('paramsByStreamId', paramsByStreamId);
 
     const segments = getGuaranteedSegments(segmentsIn, fileDuration);
+    await ensureOutputDirExists(outputDir);
 
     const singleProgresses: Record<number, number> = {};
     function onSingleProgress(id: number, singleProgress: number) {

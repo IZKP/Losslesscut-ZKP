@@ -13,6 +13,7 @@ import BatchFile from './BatchFile';
 import { controlsBackground, darkModeTransition, primaryColor } from '../colors';
 import type { BatchFile as BatchFileType } from '../types';
 import useUserSettings from '../hooks/useUserSettings';
+import { showItemInFolder } from '../util';
 
 const evDedup = (paths: string[]) => [...new Set(paths)];
 const remote = window.require('@electron/remote');
@@ -391,9 +392,16 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
 
     const paths = selectedFolderFiles.includes(path) ? selectedFolderFiles : [path];
     const count = paths.length;
+    const clickedFile = folderPlaylistFiles.find((file) => file.path === path);
     setSelectedFolderFiles(paths);
     lastSelectedFolderPathRef.current = path;
     remote.Menu.buildFromTemplate([
+      {
+        label: 'Show in folder',
+        enabled: clickedFile?.missing !== true,
+        click: () => showItemInFolder(path),
+      },
+      { type: 'separator' },
       {
         label: 'Rename',
         enabled: count === 1,
@@ -410,7 +418,7 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
         click: () => addFolderPlaylistFilesToBatch(paths),
       },
     ]).popup({ window: remote.getCurrentWindow() });
-  }, [addFolderPlaylistFilesToBatch, deleteFolderSelection, onRenameFile, selectedFolderFiles]);
+  }, [addFolderPlaylistFilesToBatch, deleteFolderSelection, folderPlaylistFiles, onRenameFile, selectedFolderFiles]);
 
   const SortIcon = sortDesc ? FaSortAlphaDown : FaSortAlphaUp;
 

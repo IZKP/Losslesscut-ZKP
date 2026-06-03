@@ -92,6 +92,10 @@ export default function useUserSettingsRoot() {
   useEffect(() => safeSetConfig({ enableAskForFileOpenAction }), [enableAskForFileOpenAction]);
   const [playbackVolume, setPlaybackVolume] = useState(safeGetConfigInitial('playbackVolume'));
   useEffect(() => safeSetConfig({ playbackVolume }), [playbackVolume]);
+  const [autoPlayNextFolderPlaylistFile, setAutoPlayNextFolderPlaylistFile] = useState(safeGetConfigInitial('autoPlayNextFolderPlaylistFile'));
+  useEffect(() => safeSetConfig({ autoPlayNextFolderPlaylistFile }), [autoPlayNextFolderPlaylistFile]);
+  const [loopCurrentVideo, setLoopCurrentVideo] = useState(safeGetConfigInitial('loopCurrentVideo'));
+  useEffect(() => safeSetConfig({ loopCurrentVideo }), [loopCurrentVideo]);
   const [autoSaveProjectFile, setAutoSaveProjectFile] = useState(safeGetConfigInitial('autoSaveProjectFile'));
   useEffect(() => safeSetConfig({ autoSaveProjectFile }), [autoSaveProjectFile]);
   const [wheelSensitivity, setWheelSensitivity] = useState(safeGetConfigInitial('wheelSensitivity'));
@@ -250,6 +254,8 @@ export default function useUserSettingsRoot() {
     enableImportChapters,
     enableAskForFileOpenAction,
     playbackVolume,
+    autoPlayNextFolderPlaylistFile,
+    loopCurrentVideo,
     autoSaveProjectFile,
     wheelSensitivity,
     waveformHeight,
@@ -328,6 +334,8 @@ export default function useUserSettingsRoot() {
     setEnableImportChapters,
     setEnableAskForFileOpenAction,
     setPlaybackVolume,
+    setAutoPlayNextFolderPlaylistFile,
+    setLoopCurrentVideo,
     setAutoSaveProjectFile,
     setWheelSensitivity,
     setWaveformHeight,

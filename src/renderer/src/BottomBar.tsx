@@ -1,10 +1,10 @@
 import type { CSSProperties, ClipboardEvent, Dispatch, FormEvent, SetStateAction } from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { MdRotate90DegreesCcw } from 'react-icons/md';
+import { MdRepeatOne, MdRotate90DegreesCcw } from 'react-icons/md';
 import { useTranslation } from 'react-i18next';
 import { IoIosCamera, IoMdKey, IoMdSpeedometer } from 'react-icons/io';
-import { FaYinYang, FaTrashAlt, FaStepBackward, FaStepForward, FaCaretLeft, FaCaretRight, FaPause, FaPlay, FaImages, FaKey } from 'react-icons/fa';
+import { FaYinYang, FaTrashAlt, FaStepBackward, FaStepForward, FaCaretLeft, FaCaretRight, FaPause, FaPlay, FaImages, FaKey, FaRedoAlt } from 'react-icons/fa';
 import { GiSoundWaves } from 'react-icons/gi';
 // import useTraceUpdate from 'use-trace-update';
 import invariant from 'tiny-invariant';
@@ -256,7 +256,7 @@ function BottomBar({
   seekAbs, currentSegIndexSafe, cutSegments, currentCutSeg, setCutStart, setCutEnd,
   setCurrentSegIndex,
   openPreviousFile, openNextFile, jumpToEndAndPause, jumpCutStart, startTimeOffset, setCutTime,
-  playing, shortStep, togglePlay, toggleLoopSelectedSegments, hasAudio,
+  playing, shortStep, togglePlay, toggleLoopSelectedSegments, toggleLoopCurrentSegment, hasAudio,
   keyframesEnabled, toggleShowKeyframes, seekClosestKeyframe, detectedFps, isFileOpened, selectedSegments,
   darkMode,
   toggleShowThumbnails, toggleWaveformMode, waveformMode, showThumbnails,
@@ -295,6 +295,7 @@ function BottomBar({
   shortStep: (a: number) => void,
   togglePlay: () => void,
   toggleLoopSelectedSegments: () => void,
+  toggleLoopCurrentSegment: () => void,
   hasAudio: boolean,
   keyframesEnabled: boolean,
   toggleShowKeyframes: () => void,
@@ -372,7 +373,7 @@ function BottomBar({
     color: currentFrame != null && currentFrame.keyframe ? primaryTextColor : undefined,
   }), [currentFrame]);
 
-  const { invertCutSegments, setInvertCutSegments, simpleMode, toggleSimpleMode, exportConfirmEnabled } = useUserSettings();
+  const { invertCutSegments, setInvertCutSegments, simpleMode, toggleSimpleMode, exportConfirmEnabled, loopCurrentVideo, setLoopCurrentVideo } = useUserSettings();
 
   const codAssistButtonStyle = useMemo<CSSProperties>(() => ({
     display: 'inline-flex',
@@ -672,6 +673,63 @@ function BottomBar({
             <div role="button" onClick={toggleSimpleMode} style={{ fontSize: '.8em', marginLeft: '.2em' }}>{t('Toggle advanced view')}</div>
           )}
         </div>
+
+        <button
+          type="button"
+          title={t('Loop current video')}
+          aria-pressed={loopCurrentVideo}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setLoopCurrentVideo((enabled) => !enabled);
+          }}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+            width: '1.8em',
+            height: '1.8em',
+            padding: 0,
+            border: `1px solid ${loopCurrentVideo ? 'var(--gray-9)' : 'var(--gray-6)'}`,
+            borderRadius: 4,
+            background: loopCurrentVideo ? 'var(--gray-5)' : 'transparent',
+            color: loopCurrentVideo ? primaryTextColor : 'var(--gray-9)',
+            cursor: 'pointer',
+          }}
+        >
+          <FaRedoAlt style={{ fontSize: '1.05em' }} />
+        </button>
+
+        <button
+          type="button"
+          title={t('Loop highlighted segment')}
+          aria-pressed={playbackMode === 'loop-segment'}
+          disabled={currentCutSeg?.end == null}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setLoopCurrentVideo(false);
+            toggleLoopCurrentSegment();
+          }}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+            width: '1.8em',
+            height: '1.8em',
+            padding: 0,
+            border: `1px solid ${playbackMode === 'loop-segment' ? 'var(--gray-9)' : 'var(--gray-6)'}`,
+            borderRadius: 4,
+            background: playbackMode === 'loop-segment' ? 'var(--gray-5)' : 'transparent',
+            color: playbackMode === 'loop-segment' ? primaryTextColor : 'var(--gray-9)',
+            cursor: currentCutSeg?.end == null ? 'not-allowed' : 'pointer',
+            opacity: currentCutSeg?.end == null ? 0.45 : 1,
+          }}
+        >
+          <MdRepeatOne style={{ fontSize: '1.25em' }} />
+        </button>
 
         {isFileOpened && !simpleMode && (
           <>

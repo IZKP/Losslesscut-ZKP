@@ -116,6 +116,8 @@ const defaults: Config = {
   enableImportChapters: 'ask',
   enableAskForFileOpenAction: true,
   playbackVolume: 0.3, // so that we don't shock new users with loud volume
+  autoPlayNextFolderPlaylistFile: true,
+  loopCurrentVideo: false,
   autoSaveProjectFile: true,
   wheelSensitivity: 0.2,
   waveformHeight: 40,

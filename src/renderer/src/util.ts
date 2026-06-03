@@ -30,6 +30,14 @@ export const trashFile = async (path: string) => ipcRenderer.invoke('tryTrashIte
 
 export const showItemInFolder = async (path: string) => ipcRenderer.invoke('showItemInFolder', path);
 
+export const appendDiagnosticLog = async (entry: Record<string, unknown>) => ipcRenderer.invoke('appendDiagnosticLog', entry);
+
+export const getDiagnosticLogPath = async () => ipcRenderer.invoke('getDiagnosticLogPath');
+
+export const showDiagnosticLog = async () => ipcRenderer.invoke('showDiagnosticLog');
+
+export const showDiagnosticLogInFolder = async () => ipcRenderer.invoke('showDiagnosticLogInFolder');
+
 
 export function getFileDir(filePath?: string) {
   return filePath ? dirname(filePath) : undefined;

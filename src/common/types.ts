@@ -50,6 +50,8 @@ export interface Config {
   enableImportChapters: EnableImportChapters,
   enableAskForFileOpenAction: boolean,
   playbackVolume: number,
+  autoPlayNextFolderPlaylistFile: boolean,
+  loopCurrentVideo: boolean,
   autoSaveProjectFile: boolean,
   wheelSensitivity: number,
   waveformHeight: number,

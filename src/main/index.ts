@@ -21,7 +21,7 @@ import type { Asyncify } from 'type-fest';
 // eslint-disable-next-line import/no-extraneous-dependencies
 import { installExtension, REACT_DEVELOPER_TOOLS } from 'electron-devtools-installer';
 
-import logger from './logger.js';
+import logger, { logFilePath } from './logger.js';
 import menu from './menu.js';
 import * as configStore from './configStore.js';
 import { isLinux, isWindows, isMac, platform, arch, pathExists } from './util.js';
@@ -332,6 +332,16 @@ async function init() {
     });
 
     ipcMain.handle('showItemInFolder', (_e, path) => shell.showItemInFolder(path));
+
+    ipcMain.handle('appendDiagnosticLog', (_e, entry) => {
+      logger.info('renderer-diagnostic', entry);
+    });
+
+    ipcMain.handle('getDiagnosticLogPath', () => logFilePath);
+
+    ipcMain.handle('showDiagnosticLog', () => shell.openPath(logFilePath));
+
+    ipcMain.handle('showDiagnosticLogInFolder', () => shell.showItemInFolder(logFilePath));
 
     ipcMain.on('apiActionResponse', (_e, { id }) => {
       apiActionRequests.get(id)?.();

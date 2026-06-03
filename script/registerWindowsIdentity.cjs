@@ -40,6 +40,11 @@ function writeShortcutsWithElectron() {
 
 async function writeShortcuts() {
   const { app, shell } = require('electron');
+  if (app == null || shell == null) {
+    writeShortcutsWithPowerShell();
+    return;
+  }
+
   await app.whenReady();
 
   const startMenuDir = join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs');
@@ -57,6 +62,31 @@ async function writeShortcuts() {
   }
 
   app.quit();
+}
+
+function writeShortcutsWithPowerShell() {
+  const shortcutScript = `
+$ErrorActionPreference = "Stop"
+$startMenuDir = Join-Path $env:APPDATA "Microsoft\\Windows\\Start Menu\\Programs"
+New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
+$shell = New-Object -ComObject WScript.Shell
+${shortcutNames.map((shortcutName) => `
+$shortcut = $shell.CreateShortcut((Join-Path $startMenuDir ${quotePowerShell(shortcutName)}))
+$shortcut.TargetPath = ${quotePowerShell(exePath)}
+$shortcut.WorkingDirectory = ${quotePowerShell(dirname(exePath))}
+$shortcut.Description = ${quotePowerShell(appName)}
+$shortcut.IconLocation = ${quotePowerShell(`${existsSync(iconPath) ? iconPath : fallbackIconPath},0`)}
+$shortcut.Save()
+`).join('\n')}
+`;
+
+  execFileSync('powershell.exe', [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-Command',
+    shortcutScript,
+  ], { stdio: 'inherit' });
 }
 
 function registerWindowsIdentity() {

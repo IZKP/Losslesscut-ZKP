@@ -8,6 +8,7 @@ import { CSS } from '@dnd-kit/utilities';
 import useContextMenu from '../hooks/useContextMenu';
 import { dangerColor, primaryColor, primaryTextColor } from '../colors';
 import type { ContextMenuTemplate } from '../types';
+import { showItemInFolder } from '../util';
 
 function BatchFile({ path, index, isOpen, isSelected, missing, name, onSelect, onDelete, onRename, dragging }: {
   path: string,
@@ -25,6 +26,8 @@ function BatchFile({ path, index, isOpen, isSelected, missing, name, onSelect, o
 
   const { t } = useTranslation();
   const contextMenuTemplate = useMemo<ContextMenuTemplate>(() => [
+    { label: t('Show in folder'), enabled: !missing, click: () => showItemInFolder(path) },
+    { type: 'separator' },
     { label: t('Rename'), enabled: !missing, click: () => onRename?.(path) },
     { type: 'separator' },
     { label: t('Remove'), click: () => onDelete?.(path, true) },
