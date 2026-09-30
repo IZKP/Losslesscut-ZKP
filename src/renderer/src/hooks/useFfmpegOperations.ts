@@ -12,7 +12,7 @@ import { needsSmartCut, getCodecParams } from '../smartcut';
 import { getGuaranteedSegments, isDurationValid } from '../segments';
 import type { FFprobeStream } from '../../../common/ffprobe';
 import type { AvoidNegativeTs, Html5ifyMode, PreserveMetadata } from '../../../common/types';
-import type { AllFilesMeta, Chapter, CopyfileStreams, CustomTagsByFile, LiteFFprobeStream, ParamsByStreamId, SegmentToExport } from '../types';
+import type { AllFilesMeta, Chapter, CopyfileStreams, CustomTagsByFile, LiteFFprobeStream, OverlayCleanupSettings, ParamsByStreamId, SegmentToExport } from '../types';
 import type { LossyMode } from '../../../main';
 import { UserFacingError } from '../../errors';
 import mainApi from '../mainApi';
@@ -84,6 +84,37 @@ function getMatroskaFlags() {
 }
 
 const getChaptersInputArgs = (ffmetadataPath: string | undefined) => (ffmetadataPath ? ['-f', 'ffmetadata', '-i', ffmetadataPath] : []);
+
+function clampNumber(value: number, min: number, max: number) {
+  return Math.min(Math.max(value, min), max);
+}
+
+function getOverlayCleanupFilter({ overlayCleanup, videoDimensions }: {
+  overlayCleanup: OverlayCleanupSettings | undefined,
+  videoDimensions: { width: number, height: number } | undefined,
+}) {
+  if (!overlayCleanup?.enabled || videoDimensions == null) return undefined;
+
+  const { width, height } = videoDimensions;
+  if (width <= 0 || height <= 0) return undefined;
+
+  const cleanupWidth = clampNumber(Math.round(width * ((overlayCleanup.selectedRegion?.widthPercent ?? overlayCleanup.widthPercent) / 100)), 4, width);
+  const cleanupHeight = clampNumber(Math.round(height * ((overlayCleanup.selectedRegion?.heightPercent ?? overlayCleanup.heightPercent) / 100)), 4, height);
+
+  if (overlayCleanup.selectedRegion != null) {
+    const x = clampNumber(Math.round(width * (overlayCleanup.selectedRegion.xPercent / 100)), 0, Math.max(0, width - cleanupWidth));
+    const y = clampNumber(Math.round(height * (overlayCleanup.selectedRegion.yPercent / 100)), 0, Math.max(0, height - cleanupHeight));
+    return `delogo=x=${x}:y=${y}:w=${cleanupWidth}:h=${cleanupHeight}:show=0`;
+  }
+
+  const insetX = clampNumber(Math.round(width * (overlayCleanup.insetPercent / 100)), 0, Math.max(0, width - cleanupWidth));
+  const insetY = clampNumber(Math.round(height * (overlayCleanup.insetPercent / 100)), 0, Math.max(0, height - cleanupHeight));
+
+  const x = overlayCleanup.corner.endsWith('right') ? width - cleanupWidth - insetX : insetX;
+  const y = overlayCleanup.corner.startsWith('bottom') ? height - cleanupHeight - insetY : insetY;
+
+  return `delogo=x=${x}:y=${y}:w=${cleanupWidth}:h=${cleanupHeight}:show=0`;
+}
 
 async function tryDeleteFiles(paths: string[]) {
   return pMap(paths, (path) => unlinkWithRetry(path).catch((err) => console.error('Failed to delete', path, err)), { concurrency: 5 });
@@ -258,7 +289,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
   const losslessCutSingle = useCallback(async ({
     keyframeCut: ssBeforeInput, avoidNegativeTs, copyFileStreams, cutFrom, cutTo, chaptersPath, onProgress, outPath,
-    fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, customTagsByFile, paramsByStreamId, videoTimebase, detectedFps,
+    fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, customTagsByFile, paramsByStreamId, videoTimebase, detectedFps, overlayCleanup, videoDimensions,
   }: {
     keyframeCut: boolean,
     avoidNegativeTs: AvoidNegativeTs | undefined,
@@ -282,6 +313,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     paramsByStreamId: ParamsByStreamId,
     videoTimebase?: number | undefined,
     detectedFps?: number,
+    overlayCleanup?: OverlayCleanupSettings | undefined,
+    videoDimensions?: { width: number, height: number } | undefined,
   }) => {
     const frameDuration = getFrameDuration(detectedFps);
 
@@ -345,7 +378,26 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       ...flatMap(Object.entries(customTagsByFile[filePath] || []), ([key, value]) => ['-metadata', `${key}=${value}`]),
     ];
 
-    const mapStreamsArgs = getMapStreamsArgs({ copyFileStreams: copyFileStreamsFiltered, allFilesMeta, outFormat, needFlac: areWeCutting });
+    const overlayCleanupFilter = getOverlayCleanupFilter({ overlayCleanup, videoDimensions });
+    let overlayCleanupVideoOutputIndex = 0;
+    const mapStreamsArgs = getMapStreamsArgs({
+      copyFileStreams: copyFileStreamsFiltered,
+      allFilesMeta,
+      outFormat,
+      needFlac: areWeCutting,
+      ...(overlayCleanupFilter == null ? {} : { getVideoArgs: ({ outputIndex }) => {
+        const videoOutputIndex = overlayCleanupVideoOutputIndex;
+        overlayCleanupVideoOutputIndex += 1;
+
+        return [
+          `-c:${outputIndex}`, 'libx264',
+          `-filter:v:${videoOutputIndex}`, overlayCleanupFilter,
+          `-crf:v:${videoOutputIndex}`, String(clampNumber(overlayCleanup!.crf, 12, 28)),
+          `-preset:v:${videoOutputIndex}`, 'slow',
+          `-pix_fmt:v:${videoOutputIndex}`, 'yuv420p',
+        ];
+      } }),
+    });
 
     const customParamsArgs = (() => {
       const ret: string[] = [];
@@ -447,7 +499,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   }, [appendFfmpegCommandLog, cutFromAdjustmentFrames, cutToAdjustmentFrames, filePath, getOutputPlaybackRateArgs, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart]);
 
   // inspired by https://gist.github.com/fernandoherreradelasheras/5eca67f4200f1a7cc8281747da08496e
-  const cutEncodeSmartPart = useCallback(async ({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate, videoTimebase, allFilesMeta, copyFileStreams, videoStreamIndex, ffmpegExperimental }: {
+  const cutEncodeSmartPart = useCallback(async ({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate, videoTimebase, allFilesMeta, copyFileStreams, videoStreamIndex, ffmpegExperimental, overlayCleanup, videoDimensions }: {
     cutFrom: number,
     cutTo: number,
     outPath: string,
@@ -459,11 +511,29 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     copyFileStreams: CopyfileStreams,
     videoStreamIndex: number,
     ffmpegExperimental: boolean,
+    overlayCleanup?: OverlayCleanupSettings | undefined,
+    videoDimensions?: { width: number, height: number } | undefined,
   }) => {
     invariant(filePath != null);
 
+    const overlayCleanupFilter = getOverlayCleanupFilter({ overlayCleanup, videoDimensions });
+    let overlayCleanupVideoOutputIndex = 0;
+
     function getVideoArgs({ streamIndex, outputIndex }: { streamIndex: number, outputIndex: number }) {
       if (streamIndex !== videoStreamIndex) return undefined;
+
+      if (overlayCleanupFilter != null) {
+        const videoOutputIndex = overlayCleanupVideoOutputIndex;
+        overlayCleanupVideoOutputIndex += 1;
+
+        return [
+          `-c:${outputIndex}`, 'libx264',
+          `-filter:v:${videoOutputIndex}`, overlayCleanupFilter,
+          `-crf:v:${videoOutputIndex}`, String(clampNumber(overlayCleanup!.crf, 12, 28)),
+          `-preset:v:${videoOutputIndex}`, 'slow',
+          `-pix_fmt:v:${videoOutputIndex}`, 'yuv420p',
+        ];
+      }
 
       const args = [
         `-c:${outputIndex}`, videoCodec,
@@ -511,7 +581,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   }, [appendFfmpegCommandLog, filePath]);
 
   const cutMultiple = useCallback(async ({
-    outputDir, customOutDir, segments: segmentsIn, cutFileNames, fileDuration, rotation, detectedFps, onProgress: onTotalProgress, keyframeCut, copyFileStreams, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, chapters,
+    outputDir, customOutDir, segments: segmentsIn, cutFileNames, fileDuration, rotation, detectedFps, onProgress: onTotalProgress, keyframeCut, copyFileStreams, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, chapters, overlayCleanup, videoDimensions,
   }: {
     outputDir: string,
     customOutDir: string | undefined,
@@ -536,6 +606,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     customTagsByFile: CustomTagsByFile,
     paramsByStreamId: ParamsByStreamId,
     chapters: Chapter[] | undefined,
+    overlayCleanup?: OverlayCleanupSettings | undefined,
+    videoDimensions?: { width: number, height: number } | undefined,
   }) => {
     console.log('customTagsByFile', customTagsByFile);
     console.log('paramsByStreamId', paramsByStreamId);
@@ -565,7 +637,9 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
       await maybeMkDeepOutDir({ outputDir, fileOutPath: finalOutPath });
 
-      if (!isEncoding) {
+      const overlayCleanupActive = overlayCleanup?.enabled === true;
+
+      if (!isEncoding && !overlayCleanupActive) {
         // simple lossless cut
         invariant(outFormat != null);
         await losslessCutSingle({
@@ -604,7 +678,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         invariant(sourceCodecParams.videoTimebase != null);
         invariant(filePath != null);
         invariant(outFormat != null);
-        await cutEncodeSmartPart({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate: encCustomBitrate != null ? encCustomBitrate * 1000 : sourceCodecParams.videoBitrate, videoStreamIndex: videoStream.index, videoTimebase: sourceCodecParams.videoTimebase, allFilesMeta, copyFileStreams: copyFileStreamsFiltered, ffmpegExperimental });
+        await cutEncodeSmartPart({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate: encCustomBitrate != null ? encCustomBitrate * 1000 : sourceCodecParams.videoBitrate, videoStreamIndex: videoStream.index, videoTimebase: sourceCodecParams.videoTimebase, allFilesMeta, copyFileStreams: copyFileStreamsFiltered, ffmpegExperimental, overlayCleanup, videoDimensions });
       }
 
       const cutEncodeWholePart = async () => {
@@ -612,8 +686,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         return { path: finalOutPath, created: true };
       };
 
-      if (lossyMode) {
-        console.log('Lossy mode: cutting/encoding the whole segment', { desiredCutFrom, cutTo });
+      if (lossyMode || overlayCleanupActive) {
+        console.log(`${overlayCleanupActive ? 'Overlay cleanup' : 'Lossy mode'}: cutting/encoding the whole segment`, { desiredCutFrom, cutTo });
         return cutEncodeWholePart();
       }
 

@@ -19,7 +19,7 @@ import getSwal from '../swal';
 import { isMov as ffmpegIsMov } from '../util/streams';
 import useUserSettings from '../hooks/useUserSettings';
 import styles from './ExportConfirm.module.css';
-import type { SegmentToExport } from '../types';
+import type { OverlayCleanupCorner, OverlayCleanupSettings, SegmentToExport } from '../types';
 import type { GenerateOutFileNames } from '../util/outputNameTemplate';
 import { defaultCutFileTemplate, defaultCutMergedFileTemplate } from '../util/outputNameTemplate';
 import type { FFprobeStream } from '../../../common/ffprobe';
@@ -101,6 +101,10 @@ function ExportConfirm({
   toggleSettings,
   outputPlaybackRate,
   lossyMode,
+  overlayCleanup,
+  setOverlayCleanup,
+  mainVideoDimensions,
+  onSelectOverlayCleanupArea,
 } : {
   areWeCutting: boolean,
   segmentsToExport: SegmentToExport[],
@@ -128,6 +132,10 @@ function ExportConfirm({
   toggleSettings: () => void,
   outputPlaybackRate: number,
   lossyMode: LossyMode | undefined,
+  overlayCleanup: OverlayCleanupSettings,
+  setOverlayCleanup: Dispatch<SetStateAction<OverlayCleanupSettings>>,
+  mainVideoDimensions: { width: number, height: number } | undefined,
+  onSelectOverlayCleanupArea: () => void,
 }) {
   const { t } = useTranslation();
 
@@ -284,6 +292,28 @@ function ExportConfirm({
     setEncBitrate(v);
   }, [setEncBitrate]);
 
+  const handleOverlayCleanupToggle = useCallback((checked: boolean) => {
+    setOverlayCleanup((value) => ({ ...value, enabled: checked }));
+  }, [setOverlayCleanup]);
+
+  const handleOverlayCleanupCornerChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    setOverlayCleanup((value) => ({ ...value, corner: e.target.value as OverlayCleanupCorner, selectedRegion: undefined }));
+  }, [setOverlayCleanup]);
+
+  const updateOverlayCleanupNumber = useCallback((key: 'widthPercent' | 'heightPercent' | 'insetPercent' | 'crf', min: number, max: number) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    const next = Number(e.target.value);
+    if (!Number.isFinite(next)) return;
+    setOverlayCleanup((value) => ({ ...value, [key]: Math.min(Math.max(next, min), max), selectedRegion: key === 'crf' ? value.selectedRegion : undefined }));
+  }, [setOverlayCleanup]);
+
+  const clearOverlayCleanupSelection = useCallback(() => {
+    setOverlayCleanup((value) => ({ ...value, selectedRegion: undefined }));
+  }, [setOverlayCleanup]);
+
+  const onOverlayCleanupHelpPress = useCallback(() => {
+    showHelpText({ timer: 14000, text: t('Overlay cleanup re-encodes the video and reconstructs the selected corner area. Normal lossless exports are unchanged when this is off.') });
+  }, [showHelpText, t]);
+
   return (
     <ExportSheet
       width="50em"
@@ -371,6 +401,63 @@ function ExportConfirm({
               <OutDirSelector outputDir={outputDir} />
             </td>
             <td />
+          </tr>
+
+          <tr>
+            <td>
+              {t('Overlay cleanup')}
+              {overlayCleanup.enabled && (
+                <div style={{ fontSize: '85%', color: 'var(--gray-11)', marginTop: '.25em' }}>
+                  {t('Re-encodes video for the selected corner area.')}
+                </div>
+              )}
+            </td>
+            <td>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '.35em', alignItems: 'stretch' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '.5em' }}>
+                  <Switch checked={overlayCleanup.enabled} onCheckedChange={handleOverlayCleanupToggle} disabled={mainVideoDimensions == null} />
+                  {mainVideoDimensions != null && (
+                    <span style={{ color: 'var(--gray-11)', fontSize: '.8em' }}>
+                      {mainVideoDimensions.width}x{mainVideoDimensions.height}
+                    </span>
+                  )}
+                </div>
+
+                {overlayCleanup.enabled && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 4.2em 4.2em', gap: '.35em', alignItems: 'center' }}>
+                    <button type="button" onClick={onSelectOverlayCleanupArea} style={{ gridColumn: '1 / 4', height: 26 }}>
+                      {overlayCleanup.selectedRegion != null ? t('Change selected area') : t('Select area on preview')}
+                    </button>
+
+                    {overlayCleanup.selectedRegion != null && (
+                      <>
+                        <span style={{ gridColumn: '1 / 3', color: 'var(--gray-11)', fontSize: '.8em' }}>
+                          {t('Using selected area')} {overlayCleanup.selectedRegion.widthPercent.toFixed(1)}% x {overlayCleanup.selectedRegion.heightPercent.toFixed(1)}%
+                        </span>
+                        <button type="button" onClick={clearOverlayCleanupSelection} style={{ height: 24 }}>
+                          {t('Clear')}
+                        </button>
+                      </>
+                    )}
+
+                    <Select value={overlayCleanup.corner} onChange={handleOverlayCleanupCornerChange} style={{ height: 24 }}>
+                      <option value={'bottom-right' satisfies OverlayCleanupCorner}>{t('Bottom right')}</option>
+                      <option value={'bottom-left' satisfies OverlayCleanupCorner}>{t('Bottom left')}</option>
+                      <option value={'top-right' satisfies OverlayCleanupCorner}>{t('Top right')}</option>
+                      <option value={'top-left' satisfies OverlayCleanupCorner}>{t('Top left')}</option>
+                    </Select>
+                    <TextInput type="number" min={1} max={35} step={0.5} value={overlayCleanup.widthPercent} onChange={updateOverlayCleanupNumber('widthPercent', 1, 35)} title={t('Cleanup width percent')} />
+                    <TextInput type="number" min={1} max={35} step={0.5} value={overlayCleanup.heightPercent} onChange={updateOverlayCleanupNumber('heightPercent', 1, 35)} title={t('Cleanup height percent')} />
+                    <span style={{ color: 'var(--gray-11)', fontSize: '.8em' }}>{t('Inset / quality')}</span>
+                    <TextInput type="number" min={0} max={12} step={0.25} value={overlayCleanup.insetPercent} onChange={updateOverlayCleanupNumber('insetPercent', 0, 12)} title={t('Inset percent')} />
+                    <TextInput type="number" min={12} max={28} step={1} value={overlayCleanup.crf} onChange={updateOverlayCleanupNumber('crf', 12, 28)} title={t('Quality CRF')} />
+                  </div>
+                )}
+              </div>
+            </td>
+            <td>
+              <HelpIcon onClick={onOverlayCleanupHelpPress} />
+            </td>
           </tr>
 
           {canEditSegTemplate && (

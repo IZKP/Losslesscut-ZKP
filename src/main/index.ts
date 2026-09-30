@@ -3,16 +3,17 @@ process.traceProcessWarnings = true;
 
 /* eslint-disable import/first */
 // eslint-disable-next-line import/no-extraneous-dependencies
-import electron, { BrowserWindow, type BrowserWindowConstructorOptions, nativeTheme, shell, app, ipcMain, Notification, type NotificationConstructorOptions } from 'electron';
+import electron, { BrowserWindow, type BrowserWindowConstructorOptions, nativeTheme, shell, app, ipcMain, protocol, Notification, type NotificationConstructorOptions } from 'electron';
 import i18n from 'i18next';
 import debounce from 'lodash.debounce/index.js';
 import yargsParser from 'yargs-parser';
 import JSON5 from 'json5';
 import remote from '@electron/remote/main/index.js';
-import { stat } from 'node:fs/promises';
+import { stat, open, rm, readdir, type FileHandle } from 'node:fs/promises';
 import assert from 'node:assert';
 import timers from 'node:timers/promises';
-import { join } from 'node:path';
+import { join, basename, extname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import electronUnhandled from 'electron-unhandled';
@@ -40,6 +41,17 @@ import * as compatPlayer from './compatPlayer.js';
 import { downloadMediaUrl } from './ffmpeg.js';
 
 const windowsAppUserModelId = 'com.zkp.losslesscut';
+const legacyPlaybackCacheDirName = 'LosslessCut-ZKP-playback-cache';
+const playbackStreamScheme = 'llc-media';
+
+interface ActivePlaybackStream {
+  handle: FileHandle,
+  size: number,
+  contentType: string,
+  sourcePath: string,
+}
+
+const activePlaybackStreams = new Map<string, ActivePlaybackStream>();
 
 electronUnhandled({ showDialog: true, logger: (err) => logger.error('electron-unhandled', err) });
 
@@ -47,6 +59,10 @@ electronUnhandled({ showDialog: true, logger: (err) => logger.error('electron-un
 // https://peter.sh/experiments/chromium-command-line-switches/
 // https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/platform/runtime_enabled_features.json5
 app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
+protocol.registerSchemesAsPrivileged([{
+  scheme: playbackStreamScheme,
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+}]);
 
 remote.initialize();
 
@@ -70,6 +86,166 @@ let askBeforeClose = false;
 let rendererReady = false;
 let newVersion: string | undefined;
 let disableNetworking: boolean;
+let diagnosticHeadless = false;
+
+const isEnoentError = (err: unknown) => err instanceof Error && 'code' in err && err.code === 'ENOENT';
+
+const getPlaybackContentType = (path: string) => {
+  const byExtension: Record<string, string> = {
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.webm': 'video/webm',
+    '.avi': 'video/x-msvideo',
+    '.wmv': 'video/x-ms-wmv',
+    '.flv': 'video/x-flv',
+    '.ts': 'video/mp2t',
+    '.mts': 'video/mp2t',
+    '.m2ts': 'video/mp2t',
+    '.mpg': 'video/mpeg',
+    '.mpeg': 'video/mpeg',
+    '.3gp': 'video/3gpp',
+    '.ogv': 'video/ogg',
+  };
+  return byExtension[extname(path).toLocaleLowerCase()] ?? 'application/octet-stream';
+};
+
+const parseByteRange = (rangeHeader: string | null, size: number) => {
+  if (rangeHeader == null) return { start: 0, end: Math.max(size - 1, 0), partial: false };
+  const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+  if (match == null || (match[1] === '' && match[2] === '')) return undefined;
+
+  let start: number;
+  let end: number;
+  if (match[1] === '') {
+    const suffixLength = Number(match[2]);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return undefined;
+    start = Math.max(size - suffixLength, 0);
+    end = Math.max(size - 1, 0);
+  } else {
+    start = Number(match[1]);
+    end = match[2] !== '' ? Number(match[2]) : Math.max(size - 1, 0);
+  }
+
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) return undefined;
+  return { start, end: Math.min(end, size - 1), partial: true };
+};
+
+const createPlaybackStream = async (sourcePath: string) => {
+  const handle = await open(sourcePath, 'r');
+  try {
+    const fileStat = await handle.stat();
+    if (!fileStat.isFile()) throw new Error('Playback source is not a regular file');
+    const token = randomUUID();
+    activePlaybackStreams.set(token, {
+      handle,
+      size: fileStat.size,
+      contentType: getPlaybackContentType(sourcePath),
+      sourcePath,
+    });
+    return {
+      token,
+      url: `${playbackStreamScheme}://stream/${token}/${encodeURIComponent(basename(sourcePath))}`,
+    };
+  } catch (err) {
+    await handle.close();
+    throw err;
+  }
+};
+
+const releasePlaybackStream = async (token: string) => {
+  const entry = activePlaybackStreams.get(token);
+  if (entry == null) return false;
+  activePlaybackStreams.delete(token);
+  await entry.handle.close();
+  return true;
+};
+
+const cleanupPlaybackStreams = async () => {
+  const tokens = [...activePlaybackStreams.keys()];
+  await Promise.all(tokens.map((token) => releasePlaybackStream(token).catch((err) => logger.warn('Failed to close playback stream', token, err))));
+};
+
+const handlePlaybackStreamRequest = (request: Request) => {
+  const token = new URL(request.url).pathname.split('/').find(Boolean);
+  const entry = token != null ? activePlaybackStreams.get(token) : undefined;
+  if (entry == null) return new Response('Playback stream not found', { status: 404 });
+
+  const range = parseByteRange(request.headers.get('range'), entry.size);
+  if (range == null) {
+    return new Response(null, {
+      status: 416,
+      headers: { 'Content-Range': `bytes */${entry.size}` },
+    });
+  }
+
+  const headers = new Headers({
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(range.end - range.start + 1),
+    'Content-Type': entry.contentType,
+  });
+  if (range.partial) headers.set('Content-Range', `bytes ${range.start}-${range.end}/${entry.size}`);
+  if (request.method === 'HEAD') return new Response(null, { status: range.partial ? 206 : 200, headers });
+
+  let position = range.start;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (position > range.end) {
+        controller.close();
+        return;
+      }
+
+      const length = Math.min(1024 * 1024, range.end - position + 1);
+      const buffer = Buffer.allocUnsafe(length);
+      try {
+        const { bytesRead } = await entry.handle.read(buffer, 0, length, position);
+        if (bytesRead === 0) {
+          controller.close();
+          return;
+        }
+        position += bytesRead;
+        controller.enqueue(buffer.subarray(0, bytesRead));
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+  return new Response(body, { status: range.partial ? 206 : 200, headers });
+};
+
+const cleanupLegacyPlaybackCache = async ({ allowMultipleInstances }: { allowMultipleInstances: boolean }) => {
+  const cacheDir = join(app.getPath('temp'), legacyPlaybackCacheDirName);
+  if (!allowMultipleInstances) {
+    await rm(cacheDir, { recursive: true, force: true });
+    return;
+  }
+
+  let entries;
+  try {
+    entries = await readdir(cacheDir, { withFileTypes: true });
+  } catch (err) {
+    if (!isEnoentError(err)) logger.warn('Failed to enumerate legacy playback cache', err);
+    return;
+  }
+
+  const staleBefore = Date.now() - (24 * 60 * 60 * 1000);
+  await Promise.all(entries.filter((entry) => entry.isFile()).map(async (entry) => {
+    const path = join(cacheDir, entry.name);
+    try {
+      const fileStat = await stat(path);
+      if (fileStat.birthtimeMs < staleBefore) await rm(path, { force: true });
+    } catch (err) {
+      if (!isEnoentError(err)) logger.warn('Failed to clean legacy playback cache file', path, err);
+    }
+  }));
+};
+
+const cleanupStalePlaybackCaches = async ({ allowMultipleInstances }: { allowMultipleInstances: boolean }) => {
+  await cleanupLegacyPlaybackCache({ allowMultipleInstances });
+};
 
 const openFiles = (paths: string[]) => mainWindow!.webContents.send('openFiles', paths);
 
@@ -135,9 +311,13 @@ function createWindow() {
       nodeIntegration: true,
       // https://github.com/electron/electron/issues/5107
       webSecurity: !isDev,
+      backgroundThrottling: !diagnosticHeadless,
       preload: fileURLToPath(new URL('../preload/index.cjs', import.meta.url)),
     },
     backgroundColor: darkMode ? '#333' : '#fff',
+    show: !diagnosticHeadless,
+    focusable: !diagnosticHeadless,
+    skipTaskbar: diagnosticHeadless,
     minWidth: 300,
     minHeight: 300,
   });
@@ -148,9 +328,11 @@ function createWindow() {
 
   attachContextMenu(mainWindow);
 
-  if (isDev) mainWindow.loadURL('http://localhost:3001');
+  if (isDev && !diagnosticHeadless) mainWindow.loadURL('http://localhost:3001');
   // Need to useloadFile for special characters https://github.com/mifi/lossless-cut/issues/40
   else mainWindow.loadFile('out/renderer/index.html');
+
+  if (diagnosticHeadless) mainWindow.webContents.setAudioMuted(true);
 
   // Open the DevTools.
   // mainWindow.webContents.openDevTools()
@@ -161,6 +343,7 @@ function createWindow() {
     // in an array if your app supports multi windows, this is the time
     // when you should delete the corresponding element.
     mainWindow = null;
+    cleanupPlaybackStreams().catch((err) => logger.warn('Failed to close playback streams', err));
   });
 
   // https://stackoverflow.com/questions/39574636/prompt-to-save-quit-before-closing-window/47434365
@@ -225,7 +408,7 @@ function parseCliArgs(rawArgv = process.argv) {
   const argsWithoutAppName = rawArgv.length > ignoreFirstArgs ? rawArgv.slice(ignoreFirstArgs) : [];
 
   return yargsParser(argsWithoutAppName, {
-    boolean: ['disable-networking'],
+    boolean: ['disable-networking', 'diagnostic-headless'],
     string: ['settings-json', 'config-dir', 'lossy-mode'],
   });
 }
@@ -263,11 +446,21 @@ async function init() {
 
     const allowMultipleInstances = configStore.get('allowMultipleInstances');
     const language = configStore.get('language');
+    diagnosticHeadless = argv['diagnosticHeadless'] === true;
 
-    if (!allowMultipleInstances && !safeRequestSingleInstanceLock({ argv: process.argv })) {
+    if (!diagnosticHeadless && !allowMultipleInstances && !safeRequestSingleInstanceLock({ argv: process.argv })) {
       logger.info('Found running instance, quitting');
       app.quit();
       return;
+    }
+
+    if (!diagnosticHeadless) {
+      try {
+        await cleanupStalePlaybackCaches({ allowMultipleInstances });
+        logger.info('Cleaned stale playback caches');
+      } catch (err) {
+        logger.warn('Failed to clean stale playback caches', err);
+      }
     }
 
     // On macOS, the system enforces single instance automatically when users try to open a second instance of your app in Finder, and the open-file and open-url events will be emitted for that.
@@ -333,6 +526,24 @@ async function init() {
 
     ipcMain.handle('showItemInFolder', (_e, path) => shell.showItemInFolder(path));
 
+    ipcMain.handle('createPlaybackStream', async (_e, sourcePath: unknown) => {
+      if (typeof sourcePath !== 'string') return { errorCode: 'EINVAL', errorMessage: 'Invalid playback source path' };
+      try {
+        return await createPlaybackStream(sourcePath);
+      } catch (err) {
+        logger.warn('Failed to create playback stream', sourcePath, err);
+        return {
+          errorCode: err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : 'UNKNOWN',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+
+    ipcMain.handle('releasePlaybackStream', async (_e, token: unknown) => {
+      if (typeof token !== 'string') return false;
+      return releasePlaybackStream(token);
+    });
+
     ipcMain.handle('appendDiagnosticLog', (_e, entry) => {
       logger.info('renderer-diagnostic', entry);
     });
@@ -349,11 +560,12 @@ async function init() {
 
     logger.info('Waiting for app to become ready');
     await readyPromise;
+    protocol.handle(playbackStreamScheme, handlePlaybackStreamRequest);
 
     logger.info('CLI arguments', argv);
     // Only if no files to open already (open-file might have already added some files)
     if (filesToOpen.length === 0) filesToOpen = argv._.map(String);
-    if (filesToOpen.length === 0) {
+    if (!diagnosticHeadless && filesToOpen.length === 0) {
       const lastOpenedMediaFilePath = configStore.get('lastOpenedMediaFilePath');
       if (lastOpenedMediaFilePath != null && await pathExists(lastOpenedMediaFilePath)) filesToOpen = [lastOpenedMediaFilePath];
     }
@@ -379,7 +591,7 @@ async function init() {
     }
 
 
-    if (isDev) {
+    if (isDev && !diagnosticHeadless) {
       // eslint-disable-next-line @typescript-eslint/no-var-requires,global-require,import/no-extraneous-dependencies
       installExtension(REACT_DEVELOPER_TOOLS)
         .then((extension) => logger.info('Added Extension', extension.name))
@@ -392,7 +604,7 @@ async function init() {
 
     const enableUpdateCheck = configStore.get('enableUpdateCheck');
 
-    if (!disableNetworking && enableUpdateCheck && !isStoreBuild) {
+    if (!diagnosticHeadless && !disableNetworking && enableUpdateCheck && !isStoreBuild) {
       newVersion = await checkNewVersion();
       // newVersion = '1.2.3';
       if (newVersion) updateMenu();

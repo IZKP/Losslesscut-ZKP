@@ -1,6 +1,7 @@
-import type { CSSProperties, ReactEventHandler, FocusEventHandler, DragEventHandler } from 'react';
+import type { CSSProperties, ReactEventHandler, FocusEventHandler, DragEventHandler, PointerEventHandler } from 'react';
 import { memo, useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { FaRegTimesCircle } from 'react-icons/fa';
+import PreparedVideo from './components/PreparedVideo';
 import { MdRotate90DegreesCcw } from 'react-icons/md';
 import { AnimatePresence, MotionConfig } from 'motion/react';
 import i18n from 'i18next';
@@ -85,6 +86,8 @@ import {
   isMasBuild,
   readFileStats,
   appendDiagnosticLog,
+  createPlaybackStream,
+  releasePlaybackStream,
 } from './util';
 import getSwal, { errorToast, showPlaybackFailedMessage } from './swal';
 import { adjustRate, adjustRateLinear } from './util/rate-calculator';
@@ -98,7 +101,7 @@ import { generateCutFileNames as generateCutFileNamesRaw, generateCutMergedFileN
 import { rightBarWidth, leftBarWidth, ffmpegExtractWindow, zoomMax } from './util/constants';
 import BigWaveform from './components/BigWaveform';
 
-import type { BatchFile, Chapter, CustomTagsByFile, EdlExportType, EdlFileType, EdlImportType, FfmpegCommandLog, FilesMeta, FileStats, ParamsByStreamId, PlaybackMode, SegmentBase, SegmentColorIndex, SegmentTags, StateSegment, TunerType } from './types';
+import type { BatchFile, Chapter, CustomTagsByFile, EdlExportType, EdlFileType, EdlImportType, FfmpegCommandLog, FilesMeta, FileStats, FolderPlaylistSortMode, OverlayCleanupRegion, OverlayCleanupSettings, ParamsByStreamId, PlaybackMode, SegmentBase, SegmentColorIndex, SegmentTags, StateSegment, TunerType } from './types';
 import { goToTimecodeDirectArgsSchema, openFilesActionArgsSchema } from './types';
 import type { CaptureFormat, KeyboardAction, ApiActionRequest } from '../../common/types.js';
 import type { FFprobeChapter, FFprobeStream } from '../../common/ffprobe.js';
@@ -125,6 +128,8 @@ import mainApi from './mainApi.js';
 const electron = window.require('electron');
 const electronRemote = window.require('@electron/remote');
 const { lstat, readdir, mkdir, writeFile, copyFile, rm, rename: renameFsPath } = window.require('fs/promises');
+const { watch: watchFs }: typeof import('fs') = window.require('fs');
+const { execFile }: typeof import('child_process') = window.require('child_process');
 const { parse: parsePath, join: pathJoin, basename, dirname, extname } = window.require('path');
 
 const { hasDisabledNetworking, pathToFileURL, lossyMode, configStore } = window.require('@electron/remote').require('./index.js');
@@ -138,6 +143,148 @@ const defaultDetectedFps = 60;
 const codDeathMarkerStoreLimit = 200;
 const codAssistDebugDirName = 'cod-assist-debug';
 const codOcrRegions: CodOcrRegionName[] = ['title', 'deathCard', 'respawn', 'killfeed'];
+const folderPlaylistWatchDebounceMs = 450;
+const folderPlaylistWatcherFallbackIntervalMs = 30000;
+const folderPlaylistPrefetchDelayMs = 250;
+const videoFileRegex = /\.(mp4|m4v|mov|mkv|webm|avi|wmv|flv|ts|mts|m2ts|mpg|mpeg|3gp|ogv)$/i;
+
+const compareNames = (a: BatchFile, b: BatchFile) => a.name.localeCompare(b.name, 'en-US', { numeric: true });
+
+const compareOptionalNumber = (a: number | undefined, b: number | undefined, fallback: number) => {
+  if (a == null && b == null) return fallback;
+  if (a == null) return 1;
+  if (b == null) return -1;
+  return a - b || fallback;
+};
+
+const sortFolderPlaylistFiles = (files: BatchFile[], sortMode: FolderPlaylistSortMode, explorerPaths: string[] = []) => {
+  const nameSorted = [...files].sort(compareNames);
+  const explorerOrder = new Map(explorerPaths.map((path, index) => [path.toLocaleLowerCase(), index]));
+
+  return nameSorted.sort((a, b) => {
+    if (sortMode === 'explorer') {
+      const aExplorerIndex = explorerOrder.get(a.path.toLocaleLowerCase());
+      const bExplorerIndex = explorerOrder.get(b.path.toLocaleLowerCase());
+      if (aExplorerIndex != null && bExplorerIndex != null) return aExplorerIndex - bExplorerIndex;
+      if (aExplorerIndex != null) return -1;
+      if (bExplorerIndex != null) return 1;
+      return compareNames(a, b);
+    }
+
+    if (sortMode === 'name-desc') return -compareNames(a, b);
+    if (sortMode === 'mtime-desc') return -compareOptionalNumber(a.mtime, b.mtime, compareNames(a, b));
+    if (sortMode === 'mtime-asc') return compareOptionalNumber(a.mtime, b.mtime, compareNames(a, b));
+    if (sortMode === 'birthtime-desc') return -compareOptionalNumber(a.birthtime, b.birthtime, compareNames(a, b));
+    if (sortMode === 'birthtime-asc') return compareOptionalNumber(a.birthtime, b.birthtime, compareNames(a, b));
+    if (sortMode === 'size-desc') return -compareOptionalNumber(a.size, b.size, compareNames(a, b));
+    if (sortMode === 'size-asc') return compareOptionalNumber(a.size, b.size, compareNames(a, b));
+
+    return compareNames(a, b);
+  });
+};
+
+const areFolderPlaylistFilesEqual = (a: BatchFile[], b: BatchFile[]) => (
+  a.length === b.length
+  && a.every((file, index) => {
+    const other = b[index];
+    return other != null
+      && file.path === other.path
+      && file.name === other.name
+      && file.missing === other.missing
+      && file.size === other.size
+      && file.mtime === other.mtime
+      && file.ctime === other.ctime
+      && file.birthtime === other.birthtime;
+  })
+);
+
+const isEnoentError = (err: unknown) => err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT';
+
+const findExistingSiblingPath = async (targetPath: string) => {
+  const parentDir = dirname(targetPath);
+  const targetName = basename(targetPath);
+
+  const siblingNames = await readdir(parentDir);
+  const exactMatch = siblingNames.find((name) => name === targetName);
+  const caseInsensitiveMatch = siblingNames.find((name) => name.toLocaleLowerCase() === targetName.toLocaleLowerCase());
+  const match = exactMatch ?? caseInsensitiveMatch;
+
+  return match != null ? pathJoin(parentDir, match) : undefined;
+};
+
+const lstatOpenPath = async (targetPath: string) => {
+  try {
+    return { path: targetPath, stat: await lstat(targetPath) };
+  } catch (err) {
+    if (!isEnoentError(err)) throw err;
+
+    const siblingPath = await findExistingSiblingPath(targetPath);
+    if (siblingPath == null || siblingPath === targetPath) throw err;
+
+    return { path: siblingPath, stat: await lstat(siblingPath) };
+  }
+};
+
+const readExplorerFolderOrder = (dir: string) => new Promise<string[]>((resolve) => {
+  if (process.platform !== 'win32') {
+    resolve([]);
+    return;
+  }
+
+  const script = `
+$target = [System.IO.Path]::GetFullPath($args[0]).TrimEnd('\\')
+$shell = New-Object -ComObject Shell.Application
+$paths = @()
+foreach ($window in @($shell.Windows())) {
+  try {
+    $folderPath = [System.IO.Path]::GetFullPath($window.Document.Folder.Self.Path).TrimEnd('\\')
+    if ($folderPath -ieq $target) {
+      foreach ($item in @($window.Document.Folder.Items())) {
+        if (-not $item.IsFolder) { $paths += [string]$item.Path }
+      }
+      break
+    }
+  } catch {}
+}
+$paths | ConvertTo-Json -Compress
+`;
+
+  execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script, dir], { windowsHide: true, timeout: 2000 }, (err, stdout) => {
+    if (err != null || !stdout.trim()) {
+      resolve([]);
+      return;
+    }
+
+    try {
+      const parsed = JSON.parse(stdout);
+      resolve(Array.isArray(parsed) ? parsed.filter((path): path is string => typeof path === 'string') : (typeof parsed === 'string' ? [parsed] : []));
+    } catch {
+      resolve([]);
+    }
+  });
+});
+
+interface OverlayCleanupSelectionDraft {
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+}
+
+interface PreparedPlaybackSource {
+  video?: HTMLVideoElement,
+  sourcePath: string,
+  uri: string,
+  path?: string,
+  streamToken?: string,
+}
+
+const toPreparedPlaybackSource = ({ sourcePath, uri, path, streamToken }: PreparedPlaybackSource): PreparedPlaybackSource => ({
+  sourcePath,
+  uri,
+  ...(path != null ? { path } : {}),
+  ...(streamToken != null ? { streamToken } : {}),
+});
 
 async function getPathAvailability(paths: string[]) {
   const uniquePaths = [...new Set(paths)];
@@ -630,6 +777,16 @@ function App() {
   const [editingSegmentTags, setEditingSegmentTags] = useState<SegmentTags>();
   const [mediaSourceQuality, setMediaSourceQuality] = useState(0);
   const [encBitrate, setEncBitrate] = useState<number | undefined>();
+  const [overlayCleanup, setOverlayCleanup] = useState<OverlayCleanupSettings>({
+    enabled: false,
+    corner: 'bottom-right',
+    widthPercent: 12,
+    heightPercent: 12,
+    insetPercent: 1.5,
+    crf: 16,
+  });
+  const [overlayCleanupSelecting, setOverlayCleanupSelecting] = useState(false);
+  const [overlayCleanupSelectionDraft, setOverlayCleanupSelectionDraft] = useState<OverlayCleanupSelectionDraft>();
   const [exportCount, setExportCount] = useState(0);
   const [maxKeyframes, setMaxKeyframes] = useState(1000);
 
@@ -637,21 +794,31 @@ function App() {
 
   // Batch state / concat files
   const [batchFiles, setBatchFiles] = useState<BatchFile[]>([]);
+  const [playlistPage, setPlaylistPage] = useState<'batch' | 'folder'>('batch');
   const [selectedBatchFiles, setSelectedBatchFiles] = useState<string[]>([]);
   const [folderPlaylistFiles, setFolderPlaylistFiles] = useState<BatchFile[]>([]);
-  const [playbackCopy, setPlaybackCopy] = useState<{ sourcePath: string, path: string }>();
-  const [playbackCopyCover, setPlaybackCopyCover] = useState<{ path: string, visible: boolean }>();
+  const [folderPlaylistSortMode, setFolderPlaylistSortMode] = useState<FolderPlaylistSortMode>('explorer');
+  const [playbackCopy, setPlaybackCopy] = useState<PreparedPlaybackSource>();
+  const [directPlaybackPath, setDirectPlaybackPath] = useState<string>();
+  const [playbackCopyCover, setPlaybackCopyCover] = useState<{ uri: string, visible: boolean }>();
   const playbackCopyPendingRef = useRef(false);
-  const playbackCopyRestoreRef = useRef<{ path: string, time: number, capturedAt: number, wasPlaying: boolean, playbackRate: number, waitingForCanPlay?: boolean }>();
+  const playbackCopyRestoreRef = useRef<PreparedPlaybackSource & { time: number, capturedAt: number, wasPlaying: boolean, playbackRate: number, waitingForCanPlay?: boolean }>();
   const playbackCopyCoverVideoRef = useRef<HTMLVideoElement>(null);
   const playbackCopyCoverTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const videoTransitionCanvasRef = useRef<HTMLCanvasElement>(null);
+  const videoTransitionStartedAtRef = useRef(0);
+  const videoTransitionTargetPathRef = useRef<string>();
+  const videoTransitionHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [videoTransitionCoverVisible, setVideoTransitionCoverVisible] = useState(false);
+  const [videoTransitionCapture, setVideoTransitionCapture] = useState({ count: 0, width: 0, height: 0 });
   const suppressVideoErrorToastRef = useRef(false);
   const compatPreviewFallbackPathRef = useRef<string>();
   const refreshingExternalFileAvailabilityRef = useRef(false);
+  const reportedMissingCurrentFileRef = useRef<string>();
 
   const allUserSettings = useUserSettingsRoot();
-  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, loopCurrentVideo, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion } = allUserSettings.settings;
-  const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, prefersReducedMotion } = allUserSettings;
+  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion } = allUserSettings.settings;
+  const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, setLoopCurrentVideo, setLoopCurrentSegment, prefersReducedMotion } = allUserSettings;
 
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(!simpleMode);
 
@@ -665,6 +832,16 @@ function App() {
   const { working, setWorking, workingRef, abortWorking } = useLoading();
   const { videoRef, videoContainerRef, playbackRate, setPlaybackRate, outputPlaybackRate, setOutputPlaybackRate, commandedTime, seekAbs, playingRef, getRelevantTime, setPlaying, onSeeked, relevantTime, onStartPlaying, setCommandedTime, setOutputPlaybackRateState, commandedTimeRef, onStopPlaying, onVideoAbort, playerTime, setPlayerTime, playbackMode, setPlaybackMode, playbackModeRef, playing, play, pause, seekRel } = useVideo({ filePath });
   const playbackRateRef = useRef(playbackRate);
+
+  useEffect(() => {
+    if (!filePath) return;
+
+    if (loopCurrentSegment) {
+      if (playbackModeRef.current == null) setPlaybackMode('loop-segment');
+    } else if (playbackModeRef.current === 'loop-segment') {
+      setPlaybackMode(undefined);
+    }
+  }, [filePath, loopCurrentSegment, playbackModeRef, setPlaybackMode]);
 
   const diagnosticLog = useCallback((event: string, details: Record<string, unknown> = {}) => {
     const currentWorking = workingRef.current as boolean | { text?: string } | undefined;
@@ -695,26 +872,37 @@ function App() {
   const prefetchFolderPlaylistMetadata = useCallback((paths: string[], currentPath: string) => {
     const generation = ffprobePrefetchGenerationRef.current + 1;
     ffprobePrefetchGenerationRef.current = generation;
+    if (ffprobePrefetchTimerRef.current != null) clearTimeout(ffprobePrefetchTimerRef.current);
 
-    const pathsToPrefetch = paths
-      .filter((path) => path !== currentPath && !ffprobeMetaCacheRef.current.has(path))
-      .slice(0, 12);
+    const currentIndex = paths.indexOf(currentPath);
+    const nearbyPaths = currentIndex >= 0
+      ? [paths[currentIndex + 1], paths[currentIndex - 1], paths[currentIndex + 2]]
+      : paths.slice(0, 3);
+    const pathsToPrefetch = nearbyPaths
+      .filter((path): path is string => path != null && path !== currentPath && !ffprobeMetaCacheRef.current.has(path));
 
     if (pathsToPrefetch.length === 0) return;
 
-    diagnosticLog('folderPlaylist.prefetch.start', { count: pathsToPrefetch.length });
-    void pMap(pathsToPrefetch, async (path) => {
+    ffprobePrefetchTimerRef.current = setTimeout(() => {
       if (ffprobePrefetchGenerationRef.current !== generation) return;
-      try {
-        await getCachedFfprobeMeta(path);
-        diagnosticLog('folderPlaylist.prefetch.file.success', { path });
-      } catch (err) {
-        diagnosticLog('folderPlaylist.prefetch.file.error', { path, message: err instanceof Error ? err.message : String(err) });
-      }
-    }, { concurrency: 1 }).finally(() => {
-      if (ffprobePrefetchGenerationRef.current === generation) diagnosticLog('folderPlaylist.prefetch.done', { count: pathsToPrefetch.length });
-    });
+      diagnosticLog('folderPlaylist.prefetch.start', { count: pathsToPrefetch.length });
+      void pMap(pathsToPrefetch, async (path) => {
+        if (ffprobePrefetchGenerationRef.current !== generation) return;
+        try {
+          await getCachedFfprobeMeta(path);
+        } catch (err) {
+          diagnosticLog('folderPlaylist.prefetch.file.error', { path, message: err instanceof Error ? err.message : String(err) });
+        }
+      }, { concurrency: 1 }).finally(() => {
+        if (ffprobePrefetchGenerationRef.current === generation) diagnosticLog('folderPlaylist.prefetch.done', { count: pathsToPrefetch.length });
+      });
+    }, folderPlaylistPrefetchDelayMs);
   }, [diagnosticLog, getCachedFfprobeMeta]);
+
+  useEffect(() => () => {
+    ffprobePrefetchGenerationRef.current += 1;
+    if (ffprobePrefetchTimerRef.current != null) clearTimeout(ffprobePrefetchTimerRef.current);
+  }, []);
 
   useEffect(() => {
     playbackRateRef.current = playbackRate;
@@ -736,6 +924,73 @@ function App() {
   const pendingBatchOpenPathRef = useRef<string>();
   const ffprobeMetaCacheRef = useRef<Map<string, Promise<FileFfprobeMeta>>>(new Map());
   const ffprobePrefetchGenerationRef = useRef(0);
+  const ffprobePrefetchTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const lastFolderPlaylistPrefetchKeyRef = useRef<string>();
+  const warmVideosRef = useRef(new Map<string, { video: HTMLVideoElement, promise: ReturnType<typeof createPlaybackStream>, claimed: boolean }>());
+  const switchTimingRef = useRef<{ path: string, started: number, last: number }>();
+  const activePlaylistFiles = playlistPage === 'batch' ? batchFiles : folderPlaylistFiles;
+
+  useEffect(() => {
+    if (!filePath) return;
+    const paths = activePlaylistFiles.filter((entry) => !entry.missing).map((entry) => entry.path);
+    const key = `${playlistPage}\n${filePath}\n${paths.join('\n')}`;
+    if (lastFolderPlaylistPrefetchKeyRef.current === key) return;
+    lastFolderPlaylistPrefetchKeyRef.current = key;
+    prefetchFolderPlaylistMetadata(paths, filePath);
+  }, [activePlaylistFiles, filePath, playlistPage, prefetchFolderPlaylistMetadata]);
+
+  useEffect(() => {
+    const cache = warmVideosRef.current;
+    // loadMedia clears filePath while loading project state; retain the upcoming streams through that reset.
+    if (filePath == null) return;
+    const index = activePlaylistFiles.findIndex((entry) => entry.path === filePath);
+    const nextPaths = index === -1 ? [] : activePlaylistFiles.slice(index + 1).filter((entry) => !entry.missing).slice(0, 2).map((entry) => entry.path);
+    diagnosticLog('preload.queue', { mode: playlistPage, paths: nextPaths });
+    for (const [path, entry] of cache) {
+      if (nextPaths.includes(path) || path === filePath) continue;
+      cache.delete(path);
+      entry.video.removeAttribute('src');
+      entry.video.load();
+      entry.promise.then((result) => {
+        if (!entry.claimed && result.token) return releasePlaybackStream(result.token);
+        return undefined;
+      }).catch(console.warn);
+    }
+    for (const path of nextPaths) {
+      if (cache.has(path)) continue;
+      const video = document.createElement('video');
+      video.muted = true;
+      video.preload = 'auto';
+      const entry = { video, promise: createPlaybackStream(path), claimed: false };
+      cache.set(path, entry);
+      const started = performance.now();
+      video.onloadeddata = () => {
+        diagnosticLog('preload.frameReady', { path, durationMs: Math.round(performance.now() - started) });
+        // Enough data for the first frame; avoid reading whole recordings in the background.
+        video.preload = 'metadata';
+      };
+      video.onerror = () => diagnosticLog('preload.error', { path, message: video.error?.message });
+      entry.promise.then((result) => {
+        if (cache.get(path) !== entry || entry.claimed || !result.url) return;
+        video.src = result.url;
+        video.load();
+      }).catch(console.warn);
+    }
+  }, [activePlaylistFiles, diagnosticLog, filePath, playlistPage, workingRef]);
+
+  const clearWarmVideos = useCallback(() => {
+    for (const entry of warmVideosRef.current.values()) {
+      entry.video.removeAttribute('src');
+      entry.video.load();
+      entry.promise.then((result) => {
+        if (!entry.claimed && result.token) return releasePlaybackStream(result.token);
+        return undefined;
+      }).catch(console.warn);
+    }
+    warmVideosRef.current.clear();
+  }, []);
+
+  useEffect(() => clearWarmVideos, [clearWarmVideos]);
 
   const showFullscreenUiTemporarily = useCallback(() => {
     setFullscreenUiVisible(true);
@@ -813,50 +1068,139 @@ function App() {
 
   const isFileOpened = !!filePath;
 
+  const scanFolderPlaylist = useCallback(async ({ cancelled, reason }: { cancelled: () => boolean, reason: string }) => {
+    if (!filePath) {
+      setFolderPlaylistFiles([]);
+      return;
+    }
+
+    const scanStartedAt = performance.now();
+    try {
+      const dir = dirname(filePath);
+
+      const entries = await readdir(dir, { withFileTypes: true });
+      const videoFiles = await Promise.all(entries
+        .filter((entry) => entry.isFile() && videoFileRegex.test(entry.name))
+        .map(async (entry): Promise<BatchFile> => {
+          const path = pathJoin(dir, entry.name);
+          try {
+            const stats = await lstat(path);
+            return {
+              path,
+              name: entry.name,
+              size: stats.size,
+              mtime: stats.mtimeMs,
+              ctime: stats.ctimeMs,
+              birthtime: stats.birthtimeMs,
+            };
+          } catch {
+            return { path, name: entry.name, missing: true };
+          }
+        }));
+
+      const explorerPaths = folderPlaylistSortMode === 'explorer' ? await readExplorerFolderOrder(dir) : [];
+      if (cancelled()) return;
+
+      setFolderPlaylistFiles((previousFiles) => {
+        const foundPaths = new Set(videoFiles.map((videoFile) => videoFile.path));
+        const previousFilesByPath = new Map(previousFiles.map((previousFile) => [previousFile.path, previousFile]));
+        const unavailableFilesFromThisFolder = previousFiles
+          .filter((previousFile) => dirname(previousFile.path) === dir && !foundPaths.has(previousFile.path))
+          .map((previousFile) => ({ ...previousFile, missing: true }));
+
+        if (!foundPaths.has(filePath) && !unavailableFilesFromThisFolder.some((previousFile) => previousFile.path === filePath)) {
+          unavailableFilesFromThisFolder.push({
+            ...(previousFilesByPath.get(filePath) ?? { path: filePath, name: basename(filePath) }),
+            missing: true,
+          });
+        }
+
+        const explorerPathsWithUnavailable = [...explorerPaths];
+        if (folderPlaylistSortMode === 'explorer' && explorerPathsWithUnavailable.length > 0) {
+          unavailableFilesFromThisFolder
+            .map((unavailableFile) => ({ unavailableFile, previousIndex: previousFiles.findIndex((previousFile) => previousFile.path === unavailableFile.path) }))
+            .sort((a, b) => a.previousIndex - b.previousIndex)
+            .forEach(({ unavailableFile, previousIndex }) => {
+              const insertionIndex = previousIndex >= 0 ? Math.min(previousIndex, explorerPathsWithUnavailable.length) : explorerPathsWithUnavailable.length;
+              explorerPathsWithUnavailable.splice(insertionIndex, 0, unavailableFile.path);
+            });
+        }
+
+        const nextFiles = sortFolderPlaylistFiles([...videoFiles, ...unavailableFilesFromThisFolder], folderPlaylistSortMode, explorerPathsWithUnavailable);
+        return areFolderPlaylistFilesEqual(previousFiles, nextFiles) ? previousFiles : nextFiles;
+      });
+      diagnosticLog('folderPlaylist.scan', {
+        dir,
+        reason,
+        count: videoFiles.length,
+        sortMode: folderPlaylistSortMode,
+        explorerOrderFound: explorerPaths.length > 0,
+        durationMs: Math.round(performance.now() - scanStartedAt),
+      });
+    } catch (err) {
+      console.error('Failed to scan folder playlist', err);
+      if (!cancelled()) {
+        diagnosticLog('folderPlaylist.scan.error', { reason, message: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }, [diagnosticLog, filePath, folderPlaylistSortMode]);
+
   useEffect(() => {
     let cancelled = false;
+    let watcher: import('fs').FSWatcher | undefined;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackInterval: ReturnType<typeof setInterval> | undefined;
 
     if (!filePath) {
       setFolderPlaylistFiles([]);
       return undefined;
     }
 
-    (async () => {
-      try {
-        const dir = dirname(filePath);
-        diagnosticLog('folderPlaylist.scan.start', { dir });
+    const dir = dirname(filePath);
+    const runScan = (reason: string) => {
+      void scanFolderPlaylist({ cancelled: () => cancelled, reason });
+    };
+    const scheduleScan = (reason: string) => {
+      if (debounceTimer != null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => runScan(reason), folderPlaylistWatchDebounceMs);
+    };
+    const startFallbackRefresh = () => {
+      if (fallbackInterval != null) return;
+      fallbackInterval = setInterval(() => runScan('watcher-fallback'), folderPlaylistWatcherFallbackIntervalMs);
+    };
 
-        const entries = await readdir(dir, { withFileTypes: true });
-        const videoFiles = entries
-          .filter((entry) => entry.isFile() && /\.(mp4|m4v|mov|mkv|webm|avi|wmv|flv|ts|mts|m2ts|mpg|mpeg|3gp|ogv)$/i.test(entry.name))
-          .sort((a, b) => a.name.localeCompare(b.name, 'en-US', { numeric: true }))
-          .map((entry) => ({ path: pathJoin(dir, entry.name), name: entry.name }));
+    runScan('open');
 
-        if (!cancelled) {
-          setFolderPlaylistFiles((previousFiles) => {
-            const foundPaths = new Set(videoFiles.map((videoFile) => videoFile.path));
-            const unavailableFilesFromThisFolder = previousFiles
-              .filter((previousFile) => previousFile.missing && dirname(previousFile.path) === dir && !foundPaths.has(previousFile.path));
+    try {
+      watcher = watchFs(dir, { persistent: false }, (_eventType, filename) => {
+        if (typeof filename === 'string' && filename.length > 0 && !videoFileRegex.test(filename)) return;
+        scheduleScan('filesystem-change');
+      });
+      watcher.on('error', (err) => {
+        diagnosticLog('folderPlaylist.watcher.error', { dir, message: err.message });
+        watcher?.close();
+        watcher = undefined;
+        startFallbackRefresh();
+      });
+    } catch (err) {
+      diagnosticLog('folderPlaylist.watcher.error', { dir, message: err instanceof Error ? err.message : String(err) });
+      startFallbackRefresh();
+    }
 
-            return [...videoFiles, ...unavailableFilesFromThisFolder]
-              .sort((a, b) => a.name.localeCompare(b.name, 'en-US', { numeric: true }));
-          });
-          diagnosticLog('folderPlaylist.scan.success', { dir, count: videoFiles.length });
-          prefetchFolderPlaylistMetadata(videoFiles.map((videoFile) => videoFile.path), filePath);
-        }
-      } catch (err) {
-        console.error('Failed to scan folder playlist', err);
-        if (!cancelled) {
-          setFolderPlaylistFiles([{ path: filePath, name: basename(filePath) }]);
-          diagnosticLog('folderPlaylist.scan.error', { message: err instanceof Error ? err.message : String(err) });
-        }
-      }
-    })();
+    const handleFocus = () => scheduleScan('focus');
+    window.addEventListener('focus', handleFocus);
+    const currentWindow = electronRemote.getCurrentWindow();
+    currentWindow.on('focus', handleFocus);
 
     return () => {
       cancelled = true;
+      watcher?.close();
+      if (debounceTimer != null) clearTimeout(debounceTimer);
+      if (fallbackInterval != null) clearInterval(fallbackInterval);
+      window.removeEventListener('focus', handleFocus);
+      currentWindow.off('focus', handleFocus);
     };
-  }, [diagnosticLog, filePath, prefetchFolderPlaylistMetadata]);
+  }, [diagnosticLog, filePath, scanFolderPlaylist]);
 
   const onOutputFormatUserChange = useCallback((newFormat: string) => {
     setFileFormat(newFormat);
@@ -934,6 +1278,151 @@ function App() {
 
   const mainVideoStream = useMemo(() => videoStreams[0], [videoStreams]);
   const mainAudioStream = useMemo(() => audioStreams[0], [audioStreams]);
+  const mainVideoDimensions = useMemo(() => {
+    if (mainVideoStream?.width == null || mainVideoStream.height == null) return undefined;
+    return { width: mainVideoStream.width, height: mainVideoStream.height };
+  }, [mainVideoStream?.height, mainVideoStream?.width]);
+
+  const getOverlayCleanupVideoContentRect = useCallback(() => {
+    const video = videoRef.current;
+    const container = videoContainerRef.current;
+    if (video == null || container == null || mainVideoDimensions == null) return undefined;
+
+    const videoBounds = video.getBoundingClientRect();
+    const containerBounds = container.getBoundingClientRect();
+    const scale = Math.min(videoBounds.width / mainVideoDimensions.width, videoBounds.height / mainVideoDimensions.height);
+    const width = mainVideoDimensions.width * scale;
+    const height = mainVideoDimensions.height * scale;
+    const left = videoBounds.left + ((videoBounds.width - width) / 2) - containerBounds.left;
+    const top = videoBounds.top + ((videoBounds.height - height) / 2) - containerBounds.top;
+
+    return { left, top, width, height };
+  }, [mainVideoDimensions, videoContainerRef, videoRef]);
+
+  const getOverlayCleanupSelectionPoint = useCallback((event: Pick<PointerEvent, 'clientX' | 'clientY'>) => {
+    const contentRect = getOverlayCleanupVideoContentRect();
+    const container = videoContainerRef.current;
+    if (contentRect == null || container == null) return undefined;
+
+    const containerBounds = container.getBoundingClientRect();
+    const rawX = event.clientX - containerBounds.left - contentRect.left;
+    const rawY = event.clientY - containerBounds.top - contentRect.top;
+
+    return {
+      x: Math.min(Math.max(rawX, 0), contentRect.width),
+      y: Math.min(Math.max(rawY, 0), contentRect.height),
+      contentRect,
+    };
+  }, [getOverlayCleanupVideoContentRect, videoContainerRef]);
+
+  const startOverlayCleanupAreaSelection = useCallback(() => {
+    if (mainVideoDimensions == null) {
+      showNotification({ icon: 'warning', text: t('Open a video before selecting an overlay cleanup area.') });
+      return;
+    }
+
+    setExportConfirmOpen(false);
+    setOverlayCleanupSelectionDraft(undefined);
+    setOverlayCleanupSelecting(true);
+  }, [mainVideoDimensions, showNotification, t]);
+
+  const cancelOverlayCleanupAreaSelection = useCallback(() => {
+    setOverlayCleanupSelecting(false);
+    setOverlayCleanupSelectionDraft(undefined);
+    setExportConfirmOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!overlayCleanupSelecting) return undefined;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') cancelOverlayCleanupAreaSelection();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cancelOverlayCleanupAreaSelection, overlayCleanupSelecting]);
+
+  const onOverlayCleanupSelectionPointerDown = useCallback<PointerEventHandler<HTMLDivElement>>((event) => {
+    const point = getOverlayCleanupSelectionPoint(event);
+    if (point == null) return;
+
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setOverlayCleanupSelectionDraft({ startX: point.x, startY: point.y, endX: point.x, endY: point.y });
+  }, [getOverlayCleanupSelectionPoint]);
+
+  const onOverlayCleanupSelectionPointerMove = useCallback<PointerEventHandler<HTMLDivElement>>((event) => {
+    if (overlayCleanupSelectionDraft == null) return;
+    const point = getOverlayCleanupSelectionPoint(event);
+    if (point == null) return;
+
+    event.preventDefault();
+    setOverlayCleanupSelectionDraft((draft) => (draft == null ? draft : { ...draft, endX: point.x, endY: point.y }));
+  }, [getOverlayCleanupSelectionPoint, overlayCleanupSelectionDraft]);
+
+  const onOverlayCleanupSelectionPointerUp = useCallback<PointerEventHandler<HTMLDivElement>>((event) => {
+    if (overlayCleanupSelectionDraft == null) return;
+    const point = getOverlayCleanupSelectionPoint(event);
+    if (point == null) return;
+
+    event.preventDefault();
+    const startX = overlayCleanupSelectionDraft.startX;
+    const startY = overlayCleanupSelectionDraft.startY;
+    const endX = point.x;
+    const endY = point.y;
+    const left = Math.min(startX, endX);
+    const top = Math.min(startY, endY);
+    const width = Math.abs(endX - startX);
+    const height = Math.abs(endY - startY);
+
+    if (width < 5 || height < 5) {
+      setOverlayCleanupSelectionDraft(undefined);
+      showNotification({ icon: 'info', text: t('Drag a larger box around the area to clean up.') });
+      return;
+    }
+
+    const selectedRegion: OverlayCleanupRegion = {
+      xPercent: (left / point.contentRect.width) * 100,
+      yPercent: (top / point.contentRect.height) * 100,
+      widthPercent: (width / point.contentRect.width) * 100,
+      heightPercent: (height / point.contentRect.height) * 100,
+    };
+
+    setOverlayCleanup((value) => ({
+      ...value,
+      enabled: true,
+      selectedRegion,
+      widthPercent: Number(selectedRegion.widthPercent.toFixed(2)),
+      heightPercent: Number(selectedRegion.heightPercent.toFixed(2)),
+    }));
+    setOverlayCleanupSelecting(false);
+    setOverlayCleanupSelectionDraft(undefined);
+    setExportConfirmOpen(true);
+  }, [getOverlayCleanupSelectionPoint, overlayCleanupSelectionDraft, showNotification, t]);
+
+  const overlayCleanupSelectionStyle = useMemo<CSSProperties | undefined>(() => {
+    if (overlayCleanupSelectionDraft == null) return undefined;
+    const contentRect = getOverlayCleanupVideoContentRect();
+    if (contentRect == null) return undefined;
+
+    const left = Math.min(overlayCleanupSelectionDraft.startX, overlayCleanupSelectionDraft.endX);
+    const top = Math.min(overlayCleanupSelectionDraft.startY, overlayCleanupSelectionDraft.endY);
+    const width = Math.abs(overlayCleanupSelectionDraft.endX - overlayCleanupSelectionDraft.startX);
+    const height = Math.abs(overlayCleanupSelectionDraft.endY - overlayCleanupSelectionDraft.startY);
+
+    return {
+      position: 'absolute',
+      left: contentRect.left + left,
+      top: contentRect.top + top,
+      width,
+      height,
+      border: '2px solid #ff4d4d',
+      background: 'rgba(255, 77, 77, .18)',
+      boxShadow: '0 0 0 9999px rgba(0, 0, 0, .28)',
+      pointerEvents: 'none',
+    };
+  }, [getOverlayCleanupVideoContentRect, overlayCleanupSelectionDraft]);
 
   const activeSubtitle = useMemo(() => (activeSubtitleStreamIndex != null ? subtitlesByStreamId[activeSubtitleStreamIndex] : undefined), [activeSubtitleStreamIndex, subtitlesByStreamId]);
   const activeVideoStream = useMemo(() => (activeVideoStreamIndex != null ? videoStreams.find((stream) => stream.index === activeVideoStreamIndex) : undefined) ?? mainVideoStream, [activeVideoStreamIndex, mainVideoStream, videoStreams]);
@@ -1202,7 +1691,8 @@ function App() {
 
   const waveformMode = forceBigWaveform ? 'big-waveform' : waveformModePreference;
 
-  const currentPlaybackCopyPath = playbackCopy != null && playbackCopy.sourcePath === filePath ? playbackCopy.path : undefined;
+  const currentPlaybackSource = playbackCopy != null && playbackCopy.sourcePath === filePath ? playbackCopy : undefined;
+  const currentPlaybackCopyPath = currentPlaybackSource?.path;
   const playbackMediaFilePath = currentPlaybackCopyPath || filePath;
   const backgroundMediaFilePath = playbackMediaFilePath;
   const waveformEnabled = hasAudio && waveformMode != null;
@@ -1471,25 +1961,28 @@ function App() {
 
   const usingPreviewFile = !!previewFilePath;
   const playbackFilePath = previewFilePath || playbackMediaFilePath;
-  const pendingPlaybackCopyPath = !usingPreviewFile && playbackCopy == null ? playbackCopyRestoreRef.current?.path : undefined;
-  const playbackCopyCoverPath = playbackCopyCover?.path ?? pendingPlaybackCopyPath;
+  const pendingPlaybackCopyUri = !usingPreviewFile && playbackCopy == null ? playbackCopyRestoreRef.current?.uri : undefined;
+  const playbackCopyCoverUri = playbackCopyCover?.uri ?? pendingPlaybackCopyUri;
   const fileUri = useMemo(() => {
     if (!playbackFilePath) return ''; // Setting video src="" prevents memory leak in chromium
-    const uri = pathToFileURL(playbackFilePath).href;
+    // Open only the prepared stream; loading the original first initializes the decoder twice.
+    if (!usingPreviewFile && currentPlaybackSource == null && directPlaybackPath !== filePath) return '';
+    const uri = !usingPreviewFile && currentPlaybackSource != null ? currentPlaybackSource.uri : pathToFileURL(playbackFilePath).href;
     // https://github.com/mifi/lossless-cut/issues/1674
     if (cacheBuster !== 0) {
       const qs = new URLSearchParams();
       qs.set('t', String(cacheBuster));
-      return `${uri}?${qs.toString()}`;
+      return `${uri}${uri.includes('?') ? '&' : '?'}${qs.toString()}`;
     }
     return uri;
-  }, [cacheBuster, playbackFilePath]);
+  }, [cacheBuster, currentPlaybackSource, directPlaybackPath, filePath, playbackFilePath, usingPreviewFile]);
 
   useEffect(() => {
     let cancelled = false;
-    let tempPath: string | undefined;
+    let preparedSource: PreparedPlaybackSource | undefined;
 
     setPlaybackCopy(undefined);
+    setDirectPlaybackPath(undefined);
     setPlaybackCopyCover(undefined);
     playbackCopyPendingRef.current = filePath != null;
     if (playbackCopyCoverTimerRef.current != null) clearTimeout(playbackCopyCoverTimerRef.current);
@@ -1501,32 +1994,48 @@ function App() {
 
     (async () => {
       try {
-        const tempDir = pathJoin(electronRemote.app.getPath('temp'), 'LosslessCut-ZKP-playback-cache');
-        await mkdir(tempDir, { recursive: true });
-        tempPath = pathJoin(tempDir, `${Date.now()}-${Math.random().toString(36).slice(2)}${extname(filePath)}`);
-        await copyFile(filePath, tempPath);
-
-        if (cancelled) {
-          await rm(tempPath, { force: true });
+        const cacheStartedAt = performance.now();
+        const warm = warmVideosRef.current.get(filePath);
+        if (warm) {
+          warm.claimed = true;
+          warmVideosRef.current.delete(filePath);
+          diagnosticLog('preload.hit', { path: filePath, readyState: warm.video.readyState });
+        }
+        const streamResult = await (warm?.promise ?? createPlaybackStream(filePath));
+        if (streamResult.url != null && streamResult.token != null) {
+          preparedSource = { sourcePath: filePath, uri: streamResult.url, streamToken: streamResult.token };
+          if (warm && !warm.video.error && warm.video.getAttribute('src') === streamResult.url) {
+            preparedSource.video = warm.video;
+            diagnosticLog('preload.playerAdopted', { path: filePath, readyState: warm.video.readyState });
+          }
+          diagnosticLog('playbackStream.success', { durationMs: Math.round(performance.now() - cacheStartedAt) });
+        } else if (enablePlaybackCopyFallback) {
+          const tempDir = pathJoin(electronRemote.app.getPath('temp'), 'LosslessCut-ZKP-playback-cache');
+          await mkdir(tempDir, { recursive: true });
+          const playbackCachePath = pathJoin(tempDir, `${Date.now()}-${Math.random().toString(36).slice(2)}${extname(filePath)}`);
+          await copyFile(filePath, playbackCachePath);
+          preparedSource = { sourcePath: filePath, path: playbackCachePath, uri: pathToFileURL(playbackCachePath).href };
+          diagnosticLog('playbackCache.copyFallback.success', { durationMs: Math.round(performance.now() - cacheStartedAt) });
+        } else {
+          diagnosticLog('playbackStream.unavailable', { errorCode: streamResult.errorCode, message: streamResult.errorMessage });
+          if (!cancelled) setDirectPlaybackPath(filePath);
           return;
         }
 
-        const video = videoRef.current;
-        const restoreTime = video != null && Number.isFinite(video.currentTime) ? video.currentTime : commandedTimeRef.current;
-        playbackCopyRestoreRef.current = {
-          path: tempPath,
-          time: restoreTime,
-          capturedAt: performance.now(),
-          wasPlaying: video != null ? !video.paused && !video.ended : playingRef.current,
-          playbackRate: playbackRateRef.current,
-        };
-
-        if (video == null || video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-          setPlaybackCopy({ sourcePath: filePath, path: tempPath });
+        if (cancelled) {
+          if (preparedSource.streamToken != null) await releasePlaybackStream(preparedSource.streamToken);
+          else if (preparedSource.path != null) await rm(preparedSource.path, { force: true });
+          return;
         }
+
+        setPlaybackCopy(preparedSource);
       } catch (err) {
-        console.error('Failed to create temporary playback copy', err);
-        if (!cancelled) setPlaybackCopy(undefined);
+        console.error('Failed to prepare movable playback', err);
+        diagnosticLog('playbackCache.error', { message: err instanceof Error ? err.message : String(err) });
+        if (!cancelled) {
+          setPlaybackCopy(undefined);
+          setDirectPlaybackPath(filePath);
+        }
       } finally {
         if (!cancelled) {
           playbackCopyPendingRef.current = false;
@@ -1540,18 +2049,87 @@ function App() {
       playbackCopyRestoreRef.current = undefined;
       setPlaybackCopyCover(undefined);
       if (playbackCopyCoverTimerRef.current != null) clearTimeout(playbackCopyCoverTimerRef.current);
-      if (tempPath != null) {
-        void rm(tempPath, { force: true }).catch((err) => console.error('Failed to remove temporary playback copy', err));
+      if (preparedSource?.streamToken != null) {
+        void releasePlaybackStream(preparedSource.streamToken).catch((err) => console.error('Failed to close playback stream', err));
+      } else if (preparedSource?.path != null) {
+        void rm(preparedSource.path, { force: true }).catch((err) => console.error('Failed to remove temporary playback copy', err));
       }
     };
-  }, [commandedTimeRef, filePath, playbackRateRef, playingRef, videoRef]);
+  }, [commandedTimeRef, diagnosticLog, enablePlaybackCopyFallback, filePath, playbackRateRef, playingRef, videoRef]);
 
-  const resetState = useCallback(() => {
+  const beginVideoTransition = useCallback((targetPath: string) => {
+    const video = videoRef.current;
+    const canvas = videoTransitionCanvasRef.current;
+    if (video == null || canvas == null || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth <= 0 || video.videoHeight <= 0) return false;
+
+    try {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const context = canvas.getContext('2d');
+      if (context == null) return false;
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      if (videoTransitionHideTimerRef.current != null) clearTimeout(videoTransitionHideTimerRef.current);
+      videoTransitionStartedAtRef.current = performance.now();
+      videoTransitionTargetPathRef.current = targetPath;
+      setVideoTransitionCapture((previous) => ({ count: previous.count + 1, width: canvas.width, height: canvas.height }));
+      setVideoTransitionCoverVisible(true);
+      return true;
+    } catch (err) {
+      console.warn('Failed to retain the previous video frame', err);
+      return false;
+    }
+  }, [videoRef]);
+
+  const finishVideoTransition = useCallback(() => {
+    if (videoTransitionHideTimerRef.current != null) clearTimeout(videoTransitionHideTimerRef.current);
+    const minimumVisibleMs = 220;
+    const delay = Math.max(0, minimumVisibleMs - (performance.now() - videoTransitionStartedAtRef.current));
+    videoTransitionHideTimerRef.current = setTimeout(() => setVideoTransitionCoverVisible(false), delay);
+  }, []);
+
+  const cancelVideoTransition = useCallback(() => {
+    if (videoTransitionHideTimerRef.current != null) clearTimeout(videoTransitionHideTimerRef.current);
+    videoTransitionTargetPathRef.current = undefined;
+    setVideoTransitionCoverVisible(false);
+  }, []);
+
+  const handleVideoTransitionEnd = useCallback(() => {
+    if (videoTransitionCoverVisible) return;
+    const canvas = videoTransitionCanvasRef.current;
+    if (canvas == null) return;
+    canvas.width = 0;
+    canvas.height = 0;
+  }, [videoTransitionCoverVisible]);
+
+  useEffect(() => () => {
+    if (videoTransitionHideTimerRef.current != null) clearTimeout(videoTransitionHideTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!videoTransitionCoverVisible || filePath !== videoTransitionTargetPathRef.current || !fileUri) return undefined;
+    let animationFrame: number | undefined;
+
+    const revealWhenReady = () => {
+      const video = videoRef.current;
+      if (video != null && video.currentSrc === fileUri && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        finishVideoTransition();
+        return;
+      }
+      animationFrame = requestAnimationFrame(revealWhenReady);
+    };
+    animationFrame = requestAnimationFrame(revealWhenReady);
+
+    return () => {
+      if (animationFrame != null) cancelAnimationFrame(animationFrame);
+    };
+  }, [filePath, fileUri, finishVideoTransition, videoRef, videoTransitionCoverVisible]);
+
+  const resetState = useCallback(({ preserveTransitionCover = false }: { preserveTransitionCover?: boolean } = {}) => {
     console.log('State reset');
     const video = videoRef.current;
+    video?.pause();
     setCommandedTime(0);
-    video!.currentTime = 0;
-    setTimeout(() => play(), 250);
+    if (!preserveTransitionCover) cancelVideoTransition();
     setPlaybackRate(Number(window.localStorage.getItem('llcRememberedPlaybackRate')) || 1);
     setPlaybackCopy(undefined);
     setPlaybackCopyCover(undefined);
@@ -1597,7 +2175,7 @@ function App() {
     setCodDeathMarkersVisible(true);
     setCodDeathMarkerFilePath(undefined);
     setCodDeathMarkerRemoveMode(false);
-  }, [videoRef, setCommandedTime, setPlaybackRate, setPreviewFilePath, setUsingDummyVideo, setPlaying, playingRef, setPlaybackMode, cutSegmentsHistory, setDetectedFileFormat, setCopyStreamIdsByFile, setThumbnails, setSubtitlesByStreamId, setOutputPlaybackRateState]);
+  }, [cancelVideoTransition, videoRef, setCommandedTime, setPlaybackRate, setPreviewFilePath, setUsingDummyVideo, setPlaying, playingRef, setPlaybackMode, cutSegmentsHistory, setDetectedFileFormat, setCopyStreamIdsByFile, setThumbnails, setSubtitlesByStreamId, setOutputPlaybackRateState]);
 
 
   const showNotNativelySupportedMessage = useCallback(() => {
@@ -1730,9 +2308,10 @@ function App() {
 
     if (askBeforeClose && !(await confirmDialog({ focusConfirm: true, description: i18n.t('Are you sure you want to close the current file?') }))) return;
 
+    clearWarmVideos();
     resetState();
     clearSegments();
-  }, [isFileOpened, workingRef, askBeforeClose, confirmDialog, resetState, clearSegments]);
+  }, [isFileOpened, workingRef, askBeforeClose, confirmDialog, clearWarmVideos, resetState, clearSegments]);
 
   const closeBatch = useCallback(async () => {
     if (askBeforeClose && !(await confirmDialog({ focusConfirm: true, description: i18n.t('Are you sure you want to close the loaded batch of files?') }))) return;
@@ -2108,6 +2687,8 @@ function App() {
         paramsByStreamId,
         chapters: chaptersToAdd,
         detectedFps,
+        overlayCleanup,
+        videoDimensions: mainVideoDimensions,
       });
 
       let mergedOutFilePath: string | undefined;
@@ -2226,7 +2807,7 @@ function App() {
       setWorking(undefined);
       setProgress(undefined);
     }
-  }, [filePath, numStreamsToCopy, haveInvalidSegs, workingRef, setWorking, segmentsToChaptersOnly, cutFileTemplateOrDefault, generateCutFileNames, cutMultiple, outputDir, customOutDir, fileFormat, fileDuration, isRotationSet, effectiveRotation, copyFileStreams, allFilesMeta, keyframeCut, segmentsToExport, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, detectedFps, willMerge, enableOverwriteOutput, exportConfirmEnabled, mainFileFormat, mainStreams, exportExtraStreams, areWeCutting, simpleMode, prefersReducedMotion, cleanupChoices, hideAllNotifications, segmentsOrInverse.selected, t, cutMergedFileTemplateOrDefault, segmentsToChapters, invertCutSegments, generateCutMergedFileNames, concatCutSegments, autoDeleteMergedSegments, tryDeleteFiles, nonCopiedExtraStreams, extractStreams, askForCleanupChoices, cleanupFiles, showOsNotification, openCutFinishedDialog, handleExportFailed, rememberRecentOutDir]);
+  }, [filePath, numStreamsToCopy, haveInvalidSegs, workingRef, setWorking, segmentsToChaptersOnly, cutFileTemplateOrDefault, generateCutFileNames, cutMultiple, outputDir, customOutDir, fileFormat, fileDuration, isRotationSet, effectiveRotation, copyFileStreams, allFilesMeta, keyframeCut, segmentsToExport, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, detectedFps, overlayCleanup, mainVideoDimensions, willMerge, enableOverwriteOutput, exportConfirmEnabled, mainFileFormat, mainStreams, exportExtraStreams, areWeCutting, simpleMode, prefersReducedMotion, cleanupChoices, hideAllNotifications, segmentsOrInverse.selected, t, cutMergedFileTemplateOrDefault, segmentsToChapters, invertCutSegments, generateCutMergedFileNames, concatCutSegments, autoDeleteMergedSegments, tryDeleteFiles, nonCopiedExtraStreams, extractStreams, askForCleanupChoices, cleanupFiles, showOsNotification, openCutFinishedDialog, handleExportFailed, rememberRecentOutDir]);
 
   const onExportPress = useCallback(async () => {
     if (!filePath) return;
@@ -2399,6 +2980,14 @@ function App() {
     }
 
     diagnosticLog('loadMedia.start', { path: fp, projectPath });
+    switchTimingRef.current = { path: fp, started: performance.now(), last: performance.now() };
+    const logStage = (stage: string) => {
+      const timing = switchTimingRef.current;
+      if (timing?.path !== fp) return;
+      const now = performance.now();
+      diagnosticLog('loadMedia.timing', { path: fp, stage, stageMs: Math.round(now - timing.last), totalMs: Math.round(now - timing.started) });
+      timing.last = now;
+    };
     setWorking({ text: i18n.t('Loading file') });
     try {
       // Need to check if file is actually readable
@@ -2421,9 +3010,10 @@ function App() {
       }
 
       diagnosticLog('loadMedia.ffprobe.start', { path: fp });
-      const ffprobeMeta = await getCachedFfprobeMeta(fp);
-      const fileStats = await readFileStats(fp);
+      logStage('access');
+      const [ffprobeMeta, fileStats] = await Promise.all([getCachedFfprobeMeta(fp), readFileStats(fp)]);
       diagnosticLog('loadMedia.ffprobe.success', { path: fp, streams: ffprobeMeta.streams.length, duration: ffprobeMeta.format.duration, size: fileStats.size });
+      logStage('metadata');
       // console.log('file meta read', fileMeta);
 
       const fileFormatNew = await getDefaultOutFormat({ filePath: fp, fileMeta: ffprobeMeta });
@@ -2451,6 +3041,7 @@ function App() {
       if (storeProjectInSourceDir) await ensureAccessToSourceDir(fp);
 
       const existingHtml5FriendlyFile = await findExistingHtml5FriendlyFile(fp, cod);
+      logStage('format-and-output-directory');
 
       const needsAutoHtml5ify = !existingHtml5FriendlyFile && !willPlayerProperlyHandleVideo({ streams: ffprobeMeta.streams, hevcPlaybackSupported, isMasBuild }) && validDuration;
 
@@ -2458,7 +3049,8 @@ function App() {
 
       // BEGIN STATE UPDATES:
 
-      resetState();
+      const preserveTransitionCover = currentFilePathRef.current != null && currentFilePathRef.current !== fp && beginVideoTransition(fp);
+      resetState({ preserveTransitionCover });
       clearSegColorCounter();
 
       if (existingHtml5FriendlyFile) {
@@ -2487,6 +3079,7 @@ function App() {
       }
 
       // throw new Error('test');
+      logStage('preview-and-project');
 
       if (timecode) setStartTimeOffset(timecode);
       setDetectedFps(defaultDetectedFps);
@@ -2518,8 +3111,10 @@ function App() {
       configStore.set('lastOpenedMediaFilePath', fp);
       configStore.set('lastOpenedDirectoryPath', dirname(fp));
       lastOpenedPathRef.current = fp;
+      autoPlayNextFileRef.current = true;
       setFilePath(fp);
       diagnosticLog('loadMedia.success', { path: fp });
+      logStage('state-committed');
     } catch (err) {
       diagnosticLog('loadMedia.error', { path: fp, message: err instanceof Error ? err.message : String(err), name: err instanceof Error ? err.name : undefined });
       if (err instanceof DirectoryAccessDeclinedError) return;
@@ -2528,7 +3123,7 @@ function App() {
     } finally {
       setWorking(undefined);
     }
-  }, [storeProjectInWorkingDir, diagnosticLog, getCachedFfprobeMeta, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoad, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
+  }, [storeProjectInWorkingDir, diagnosticLog, getCachedFfprobeMeta, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, beginVideoTransition, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoad, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
 
   const refreshExternalFileAvailability = useCallback(async ({ handleCurrentFile = false }: { handleCurrentFile?: boolean } = {}) => {
     if (refreshingExternalFileAvailabilityRef.current) return;
@@ -2537,7 +3132,6 @@ function App() {
     try {
       const pathsToCheck = [
         ...batchFiles.map((batchFile) => batchFile.path),
-        ...folderPlaylistFiles.map((folderPlaylistFile) => folderPlaylistFile.path),
         ...(filePath != null ? [filePath] : []),
       ];
 
@@ -2552,34 +3146,55 @@ function App() {
         missing: availability.get(batchFile.path) === false,
       })));
 
-      setFolderPlaylistFiles((existingFolderPlaylistFiles) => existingFolderPlaylistFiles.map((folderPlaylistFile) => ({
-        ...folderPlaylistFile,
-        missing: availability.get(folderPlaylistFile.path) === false,
-      })));
-
       if (!handleCurrentFile || filePath == null || availability.get(filePath) !== false) {
+        if (filePath != null && availability.get(filePath) !== false) reportedMissingCurrentFileRef.current = undefined;
         return;
       }
 
-      const currentFolderIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === filePath);
-      const nextFolderPlaylistFile = currentFolderIndex !== -1
-        ? (
-          folderPlaylistFiles.slice(currentFolderIndex + 1).find((folderPlaylistFile) => availability.get(folderPlaylistFile.path) !== false)
-          ?? [...folderPlaylistFiles.slice(0, currentFolderIndex)].reverse().find((folderPlaylistFile) => availability.get(folderPlaylistFile.path) !== false)
-        )
-        : undefined;
+      setFolderPlaylistFiles((existingFolderPlaylistFiles) => existingFolderPlaylistFiles.map((folderPlaylistFile) => (
+        folderPlaylistFile.path === filePath ? { ...folderPlaylistFile, missing: true } : folderPlaylistFile
+      )));
 
-      if (nextFolderPlaylistFile != null) {
+      const currentFolderIndex = folderPlaylistFiles.findIndex((folderPlaylistFile) => folderPlaylistFile.path === filePath);
+      const candidateFiles = currentFolderIndex !== -1
+        ? [
+          ...folderPlaylistFiles.slice(currentFolderIndex + 1),
+          ...[...folderPlaylistFiles.slice(0, currentFolderIndex)].reverse(),
+        ]
+        : folderPlaylistFiles;
+      const availableCandidates = candidateFiles.filter((folderPlaylistFile) => !folderPlaylistFile.missing && folderPlaylistFile.path !== filePath);
+      const candidateAvailability = await getPathAvailability(availableCandidates.map((folderPlaylistFile) => folderPlaylistFile.path));
+      const nextFolderPlaylistFile = availableCandidates.find((folderPlaylistFile) => candidateAvailability.get(folderPlaylistFile.path) !== false);
+
+      diagnosticLog('folderPlaylist.currentFileRemoved', {
+        path: filePath,
+        autoAdvance: autoAdvanceOnCurrentFileRemoved,
+        nextPath: nextFolderPlaylistFile?.path,
+        hasIndependentPlayback: playbackCopy?.sourcePath === filePath,
+      });
+
+      if (autoAdvanceOnCurrentFileRemoved && nextFolderPlaylistFile != null) {
+        autoPlayNextFileRef.current = playingRef.current;
         await loadMedia({ filePath: nextFolderPlaylistFile.path });
-      } else {
-        resetState();
-        clearSegments();
+        return;
+      }
+
+      if (reportedMissingCurrentFileRef.current !== filePath) {
+        reportedMissingCurrentFileRef.current = filePath;
+        const continuingFromIndependentSource = playbackCopy?.sourcePath === filePath;
+        getSwal().toast.fire({
+          icon: 'info',
+          timer: 8000,
+          text: continuingFromIndependentSource
+            ? i18n.t('File removed from folder. Continuing from the open playback stream.')
+            : i18n.t('File removed from folder. The folder playlist will remain open.'),
+        });
       }
     } finally {
       refreshingExternalFileAvailabilityRef.current = false;
       setWorking(undefined);
     }
-  }, [batchFiles, clearSegments, filePath, folderPlaylistFiles, loadMedia, resetState, setWorking]);
+  }, [autoAdvanceOnCurrentFileRemoved, batchFiles, diagnosticLog, filePath, folderPlaylistFiles, loadMedia, playbackCopy, playingRef, setWorking]);
 
   useEffect(() => {
     const handleWindowFocus = () => {
@@ -2751,10 +3366,11 @@ function App() {
   }, [batchOpenSingleFile, folderPlaylistFiles]);
 
   const addFolderPlaylistFileToBatch = useCallback((path: string) => {
-    if (folderPlaylistFiles.some((folderPlaylistFile) => folderPlaylistFile.path === path && folderPlaylistFile.missing)) return;
+    const folderPlaylistFile = folderPlaylistFiles.find((file) => file.path === path);
+    if (folderPlaylistFile?.missing) return;
     setBatchFiles((existingBatchFiles) => {
       if (existingBatchFiles.some((batchFile) => batchFile.path === path)) return existingBatchFiles;
-      return [...existingBatchFiles, { path, name: basename(path) }];
+      return [...existingBatchFiles, folderPlaylistFile ?? { path, name: basename(path) }];
     });
     setSelectedBatchFiles([path]);
   }, [folderPlaylistFiles]);
@@ -2819,7 +3435,7 @@ function App() {
     videoRef.current.playbackRate = playbackRate;
 
     const playbackCopyRestore = playbackCopyRestoreRef.current;
-    if (playbackCopyRestore != null && playbackFilePath === playbackCopyRestore.path) {
+    if (playbackCopyRestore != null && fileUri === playbackCopyRestore.uri) {
       if (Number.isFinite(playbackCopyRestore.time)) {
         const elapsedSeconds = playbackCopyRestore.wasPlaying ? (performance.now() - playbackCopyRestore.capturedAt) / 1000 : 0;
         const restoreTime = Math.min(playbackCopyRestore.time + elapsedSeconds, Math.max(videoRef.current.duration - 0.05, 0));
@@ -2836,16 +3452,23 @@ function App() {
       autoPlayNextFileRef.current = false;
       videoRef.current.play().catch(console.error);
     }
-  }, [playbackFilePath, playbackRate, setCommandedTime, videoRef]);
+  }, [fileUri, playbackRate, setCommandedTime, videoRef]);
 
   const handleVideoCanPlay = useCallback(() => {
+    const timing = switchTimingRef.current;
+    if (timing && timing.path === currentFilePathRef.current && videoRef.current?.currentSrc === fileUri) {
+      diagnosticLog('loadMedia.playable', { path: timing.path, totalMs: Math.round(performance.now() - timing.started) });
+      switchTimingRef.current = undefined;
+    }
     const playbackCopyRestore = playbackCopyRestoreRef.current;
-    if (playbackCopyCover != null && playbackFilePath === playbackCopyCover.path) {
+    if (playbackCopyCover != null && fileUri === playbackCopyCover.uri) {
       if (playbackCopyCoverTimerRef.current != null) clearTimeout(playbackCopyCoverTimerRef.current);
       playbackCopyCoverTimerRef.current = setTimeout(() => setPlaybackCopyCover(undefined), 180);
     }
 
-    if (playbackCopyRestore == null || playbackFilePath !== playbackCopyRestore.path || !playbackCopyRestore.waitingForCanPlay) return;
+    if (videoTransitionCoverVisible) finishVideoTransition();
+
+    if (playbackCopyRestore == null || fileUri !== playbackCopyRestore.uri || !playbackCopyRestore.waitingForCanPlay) return;
 
     playbackCopyRestoreRef.current = undefined;
     videoRef.current?.play()
@@ -2854,11 +3477,11 @@ function App() {
         setPlaying(true);
       })
       .catch(console.error);
-  }, [playbackCopyCover, playbackFilePath, playingRef, setPlaying, videoRef]);
+  }, [fileUri, finishVideoTransition, playbackCopyCover, playingRef, setPlaying, videoRef, videoTransitionCoverVisible]);
 
   const syncPlaybackCopyCover = useCallback((video: HTMLVideoElement) => {
     const playbackCopyRestore = playbackCopyRestoreRef.current;
-    if (playbackCopyRestore?.path == null || video.src !== pathToFileURL(playbackCopyRestore.path).href) return;
+    if (playbackCopyRestore?.uri == null || video.src !== playbackCopyRestore.uri) return;
 
     if (Number.isFinite(playbackCopyRestore.time)) {
       const elapsedSeconds = playbackCopyRestore.wasPlaying ? (performance.now() - playbackCopyRestore.capturedAt) / 1000 : 0;
@@ -2878,7 +3501,7 @@ function App() {
     if (filePath == null || playbackCopy != null) return;
 
     const playbackCopyRestore = playbackCopyRestoreRef.current;
-    if (playbackCopyRestore?.path == null) return;
+    if (playbackCopyRestore?.uri == null) return;
 
     const coverVideo = playbackCopyCoverVideoRef.current;
     if (coverVideo != null) {
@@ -2886,18 +3509,19 @@ function App() {
       if (playbackCopyRestore.wasPlaying) void coverVideo.play().catch(console.error);
     }
 
-    setPlaybackCopyCover({ path: playbackCopyRestore.path, visible: true });
+    const preparedSource = toPreparedPlaybackSource(playbackCopyRestore);
+    setPlaybackCopyCover({ uri: playbackCopyRestore.uri, visible: true });
     if (playbackCopyCoverTimerRef.current != null) clearTimeout(playbackCopyCoverTimerRef.current);
-    playbackCopyCoverTimerRef.current = setTimeout(() => setPlaybackCopy({ sourcePath: filePath, path: playbackCopyRestore.path }), 180);
+    playbackCopyCoverTimerRef.current = setTimeout(() => setPlaybackCopy(preparedSource), 180);
   }, [filePath, playbackCopy, syncPlaybackCopyCover]);
 
   const handlePlaybackCopyCoverTransitionEnd = useCallback(() => {
     if (filePath == null || playbackCopy != null) return;
 
     const playbackCopyRestore = playbackCopyRestoreRef.current;
-    if (playbackCopyRestore?.path == null || playbackCopyCover?.path !== playbackCopyRestore.path || !playbackCopyCover.visible) return;
+    if (playbackCopyRestore?.uri == null || playbackCopyCover?.uri !== playbackCopyRestore.uri || !playbackCopyCover.visible) return;
 
-    setPlaybackCopy({ sourcePath: filePath, path: playbackCopyRestore.path });
+    setPlaybackCopy(toPreparedPlaybackSource(playbackCopyRestore));
   }, [filePath, playbackCopy, playbackCopyCover]);
 
   const handleVideoEnded = useCallback(async () => {
@@ -3083,29 +3707,39 @@ function App() {
       console.log('userOpenFiles');
       console.log(newFilePaths.join('\n'));
 
-      lastOpenedPathRef.current = newFilePaths[0]!;
-      if ((await lstat(lastOpenedPathRef.current)).isDirectory()) configStore.set('lastOpenedDirectoryPath', lastOpenedPathRef.current);
-      else configStore.set('lastOpenedDirectoryPath', dirname(lastOpenedPathRef.current));
+      const firstOpenPath = await lstatOpenPath(newFilePaths[0]!);
+      if (firstOpenPath.path !== newFilePaths[0]) {
+        console.warn('Recovered open path:', newFilePaths[0], '->', firstOpenPath.path);
+        newFilePaths = [firstOpenPath.path, ...newFilePaths.slice(1)];
+      }
+
+      lastOpenedPathRef.current = firstOpenPath.path;
+      if (firstOpenPath.stat.isDirectory()) configStore.set('lastOpenedDirectoryPath', firstOpenPath.path);
+      else configStore.set('lastOpenedDirectoryPath', dirname(firstOpenPath.path));
 
       let firstNewFilePath = newFilePaths[0]!;
 
       // first check if it is a single directory, and if so, read it recursively
-      if (newFilePaths.length === 1 && (await lstat(firstNewFilePath)).isDirectory()) {
+      if (newFilePaths.length === 1 && firstOpenPath.stat.isDirectory()) {
         console.log('Reading directory...');
         invariant(firstNewFilePath != null);
         newFilePaths = await readDirRecursively(firstNewFilePath);
       }
 
       // Only allow opening regular files
+      const resolvedNewFilePaths: string[] = [];
       for (const path of newFilePaths) {
-        const fileStat = await lstat(path);
+        const { path: resolvedPath, stat: fileStat } = await lstatOpenPath(path);
 
         if (!fileStat.isFile()) {
           errorToast(i18n.t('Cannot open anything else than regular files'));
-          console.warn('Not a file:', path);
+          console.warn('Not a file:', resolvedPath);
           return;
         }
+
+        resolvedNewFilePaths.push(resolvedPath);
       }
+      newFilePaths = resolvedNewFilePaths;
 
       if (newFilePaths.length > 1 && alwaysConcatMultipleFiles) {
         batchLoadPaths(newFilePaths);
@@ -3224,11 +3858,14 @@ function App() {
   const toggleLoopCurrentSegment = useCallback(() => {
     if (playbackModeRef.current === 'loop-segment') {
       setPlaybackMode(undefined);
+      setLoopCurrentSegment(false);
       return;
     }
 
+    setLoopCurrentVideo(false);
+    setLoopCurrentSegment(true);
     togglePlay({ requestPlaybackMode: 'loop-segment' });
-  }, [playbackModeRef, setPlaybackMode, togglePlay]);
+  }, [playbackModeRef, setLoopCurrentSegment, setLoopCurrentVideo, setPlaybackMode, togglePlay]);
 
   const copySegmentsToClipboard = useCallback(async () => {
     if (!isFileOpened || selectedSegments.length === 0) return;
@@ -3801,6 +4438,8 @@ function App() {
               {fullscreenActive && fullscreenLeftBarVisible && showLeftBar && (
                 <div style={{ position: 'fixed', left: 0, top: 8, bottom: 8, width: leftBarWidth + 120, zIndex: fullscreenBottomHover ? 5 : 15, pointerEvents: 'none', overflow: 'visible', display: 'flex', alignItems: 'stretch' }}>
                     <BatchFilesList
+                      page={playlistPage}
+                      setPage={setPlaylistPage}
                       selectedBatchFiles={selectedBatchFiles}
                       setSelectedBatchFiles={setSelectedBatchFiles}
                       filePath={filePath}
@@ -3814,6 +4453,8 @@ function App() {
                       onBatchConvertToSupportedFormatClick={convertFormatBatch}
                       onDrop={handleBatchFilesDrop}
                       folderPlaylistFiles={folderPlaylistFiles}
+                      folderPlaylistSortMode={folderPlaylistSortMode}
+                      setFolderPlaylistSortMode={setFolderPlaylistSortMode}
                       onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
                       addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
                       onDeleteFolderPlaylistFiles={deleteFolderPlaylistFiles}
@@ -3873,6 +4514,8 @@ function App() {
                 <AnimatePresence>
                   {showLeftBar && !fullscreenActive && (
                     <BatchFilesList
+                      page={playlistPage}
+                      setPage={setPlaylistPage}
                       selectedBatchFiles={selectedBatchFiles}
                       setSelectedBatchFiles={setSelectedBatchFiles}
                       filePath={filePath}
@@ -3886,6 +4529,8 @@ function App() {
                       onBatchConvertToSupportedFormatClick={convertFormatBatch}
                       onDrop={handleBatchFilesDrop}
                       folderPlaylistFiles={folderPlaylistFiles}
+                      folderPlaylistSortMode={folderPlaylistSortMode}
+                      setFolderPlaylistSortMode={setFolderPlaylistSortMode}
                       onFolderPlaylistFileSelect={onFolderPlaylistFileSelect}
                       addFolderPlaylistFileToBatch={addFolderPlaylistFileToBatch}
                       onDeleteFolderPlaylistFiles={deleteFolderPlaylistFiles}
@@ -3900,11 +4545,15 @@ function App() {
 
                   <div className="no-user-select" style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, visibility: !isFileOpened || !hasVideo || bigWaveformEnabled ? 'hidden' : undefined }} onWheel={onTimelineWheel}>
                     {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
-                    <video
+                    <PreparedVideo
+                      data-testid="main-video"
                       className={styles['video']}
                       tabIndex={-1}
                       muted={playbackVolume === 0 || compatPlayerEnabled}
-                      ref={videoRef}
+                      videoRef={videoRef}
+                      prepared={usingPreviewFile ? undefined : currentPlaybackSource?.video}
+                      volume={playbackVolume}
+                      rate={playbackRate}
                       style={{
                         ...videoStyle,
                         ...(fullscreenActive ? { width: '100%', height: '100%', maxWidth: 'none', maxHeight: 'none' } : {}),
@@ -3925,17 +4574,17 @@ function App() {
                       onSeeked={onSeeked}
                     >
                       {renderSubtitles()}
-                    </video>
+                    </PreparedVideo>
 
                     {playbackFilePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={playbackFilePath} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef} mediaSourceQuality={mediaSourceQuality} onPreviewFailed={handleCompatPreviewFailed} />}
 
-                    {playbackCopyCoverPath != null && (
+                    {playbackCopyCoverUri != null && (
                       <video
                         aria-hidden
                         ref={playbackCopyCoverVideoRef}
                         muted
                         preload="auto"
-                        src={pathToFileURL(playbackCopyCoverPath).href}
+                        src={playbackCopyCoverUri}
                         onLoadedMetadata={handlePlaybackCopyCoverLoadedMetadata}
                         onCanPlay={handlePlaybackCopyPreloaded}
                         onTransitionEnd={handlePlaybackCopyCoverTransitionEnd}
@@ -3952,6 +4601,73 @@ function App() {
                       />
                     )}
                   </div>
+
+                  <canvas
+                    aria-hidden
+                    data-testid="video-transition-cover"
+                    data-visible={videoTransitionCoverVisible}
+                    data-capture-count={videoTransitionCapture.count}
+                    data-captured-width={videoTransitionCapture.width}
+                    data-captured-height={videoTransitionCapture.height}
+                    ref={videoTransitionCanvasRef}
+                    onTransitionEnd={handleVideoTransitionEnd}
+                    style={{
+                      ...videoStyle,
+                      position: 'absolute',
+                      inset: 0,
+                      zIndex: 20,
+                      pointerEvents: 'none',
+                      opacity: videoTransitionCoverVisible ? 1 : 0,
+                      transition: 'opacity 120ms ease-out',
+                      background: 'black',
+                      ...(fullscreenActive ? { width: '100%', height: '100%', maxWidth: 'none', maxHeight: 'none' } : {}),
+                    }}
+                  />
+
+                  {overlayCleanupSelecting && (
+                    <div
+                      role="presentation"
+                      onPointerDown={onOverlayCleanupSelectionPointerDown}
+                      onPointerMove={onOverlayCleanupSelectionPointerMove}
+                      onPointerUp={onOverlayCleanupSelectionPointerUp}
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        zIndex: 80,
+                        cursor: 'crosshair',
+                        background: 'rgba(0, 0, 0, .08)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          position: 'absolute',
+                          top: 10,
+                          left: '50%',
+                          transform: 'translateX(-50%)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '.6em',
+                          padding: '.45em .7em',
+                          borderRadius: 6,
+                          background: 'var(--black-a9)',
+                          color: 'white',
+                          border: '1px solid rgba(255,255,255,.18)',
+                          boxShadow: '0 .25em 1em rgba(0,0,0,.35)',
+                          fontSize: 13,
+                          fontWeight: 600,
+                          pointerEvents: 'auto',
+                        }}
+                        onPointerDown={(event) => event.stopPropagation()}
+                      >
+                        <span>{t('Drag around the overlay area to clean up')}</span>
+                        <button type="button" onClick={cancelOverlayCleanupAreaSelection} style={{ height: 24 }}>
+                          {t('Cancel')}
+                        </button>
+                      </div>
+
+                      {overlayCleanupSelectionStyle != null && <div style={overlayCleanupSelectionStyle} />}
+                    </div>
+                  )}
 
                   {codDeathScanRunning && (
                     <div
@@ -4237,7 +4953,7 @@ function App() {
 
               {/* Dialogs */}
 
-              <ExportConfirm areWeCutting={areWeCutting} segmentsOrInverse={segmentsOrInverse} segmentsToExport={segmentsToExport} willMerge={willMerge} visible={exportConfirmOpen} onClosePress={closeExportConfirm} onExportConfirm={onExportConfirm} renderOutFmt={renderOutFmt} outputDir={outputDir} numStreamsTotal={numStreamsTotal} numStreamsToCopy={numStreamsToCopy} onShowStreamsSelectorClick={handleShowStreamsSelectorClick} outFormat={fileFormat} cutFileTemplate={cutFileTemplateOrDefault} cutMergedFileTemplate={cutMergedFileTemplateOrDefault} generateCutFileNames={generateCutFileNames} generateCutMergedFileNames={generateCutMergedFileNames} currentSegIndexSafe={currentSegIndexSafe} mainCopiedThumbnailStreams={mainCopiedThumbnailStreams} needSmartCut={needSmartCut} isEncoding={isEncoding} encBitrate={encBitrate} setEncBitrate={setEncBitrate} toggleSettings={toggleSettings} outputPlaybackRate={outputPlaybackRate} lossyMode={lossyMode} />
+              <ExportConfirm areWeCutting={areWeCutting} segmentsOrInverse={segmentsOrInverse} segmentsToExport={segmentsToExport} willMerge={willMerge} visible={exportConfirmOpen} onClosePress={closeExportConfirm} onExportConfirm={onExportConfirm} renderOutFmt={renderOutFmt} outputDir={outputDir} numStreamsTotal={numStreamsTotal} numStreamsToCopy={numStreamsToCopy} onShowStreamsSelectorClick={handleShowStreamsSelectorClick} outFormat={fileFormat} cutFileTemplate={cutFileTemplateOrDefault} cutMergedFileTemplate={cutMergedFileTemplateOrDefault} generateCutFileNames={generateCutFileNames} generateCutMergedFileNames={generateCutMergedFileNames} currentSegIndexSafe={currentSegIndexSafe} mainCopiedThumbnailStreams={mainCopiedThumbnailStreams} needSmartCut={needSmartCut} isEncoding={isEncoding} encBitrate={encBitrate} setEncBitrate={setEncBitrate} toggleSettings={toggleSettings} outputPlaybackRate={outputPlaybackRate} lossyMode={lossyMode} overlayCleanup={overlayCleanup} setOverlayCleanup={setOverlayCleanup} mainVideoDimensions={mainVideoDimensions} onSelectOverlayCleanupArea={startOverlayCleanupAreaSelection} />
 
               <Dialog.Root open={streamsSelectorShown} onOpenChange={setStreamsSelectorShown}>
                 <Dialog.Portal>

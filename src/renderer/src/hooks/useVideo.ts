@@ -1,7 +1,6 @@
 import type { ReactEventHandler } from 'react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { ChromiumHTMLVideoElement, PlaybackMode } from '../types';
-import { showPlaybackFailedMessage } from '../swal';
 
 export default ({ filePath }: { filePath: string | undefined }) => {
   const [commandedTime, setCommandedTimeRaw] = useState(0);
@@ -16,7 +15,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
     setPlaybackModeState(mode);
   }, []);
 
-  const videoRef = useRef<ChromiumHTMLVideoElement>(null);
+  const videoRef = useRef<ChromiumHTMLVideoElement | null>(null);
   const videoContainerRef = useRef<HTMLDivElement>(null);
 
   const setPlaybackRate = useCallback((rate: number) => {
@@ -28,11 +27,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
         window.setTimeout(() => {
           if (videoRef.current !== video || !video.paused || video.ended) return;
           video.play().catch((err) => {
-            if (err instanceof Error && err.name === 'AbortError' && 'code' in err && err.code === 20) {
-              console.error(err);
-            } else {
-              showPlaybackFailedMessage();
-            }
+            console.warn('Playback resume after speed change was interrupted', err);
           });
         }, 0);
       }
@@ -154,11 +149,8 @@ export default ({ filePath }: { filePath: string | undefined }) => {
       playingRef.current = true;
       setPlaying(true);
     }).catch((err) => {
-      if (err instanceof Error && err.name === 'AbortError' && 'code' in err && err.code === 20) { // Probably "DOMException: The play() request was interrupted by a call to pause()."
-        console.error(err);
-      } else {
-        showPlaybackFailedMessage();
-      }
+      // Media-element errors are handled by App.onVideoError. Promise rejections here are commonly caused by a source swap or pause.
+      console.warn('Playback start was interrupted', err);
     });
   }, [filePath, outputPlaybackRate, playingRef, setPlaybackRate, videoRef]);
 
@@ -194,7 +186,3 @@ export default ({ filePath }: { filePath: string | undefined }) => {
     setPlayerTime,
   };
 };
-
-
-
-

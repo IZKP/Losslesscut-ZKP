@@ -173,6 +173,31 @@ export interface BatchFile {
   path: string,
   name: string,
   missing?: boolean,
+  size?: number,
+  mtime?: number,
+  ctime?: number,
+  birthtime?: number,
+}
+
+export type FolderPlaylistSortMode = 'explorer' | 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-asc' | 'birthtime-desc' | 'birthtime-asc' | 'size-desc' | 'size-asc';
+
+export type OverlayCleanupCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
+export interface OverlayCleanupRegion {
+  xPercent: number,
+  yPercent: number,
+  widthPercent: number,
+  heightPercent: number,
+}
+
+export interface OverlayCleanupSettings {
+  enabled: boolean,
+  corner: OverlayCleanupCorner,
+  widthPercent: number,
+  heightPercent: number,
+  insetPercent: number,
+  crf: number,
+  selectedRegion?: OverlayCleanupRegion | undefined,
 }
 
 export type KeyboardLayoutMap = Map<string, string>;

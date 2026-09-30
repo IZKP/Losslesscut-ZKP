@@ -373,7 +373,7 @@ function BottomBar({
     color: currentFrame != null && currentFrame.keyframe ? primaryTextColor : undefined,
   }), [currentFrame]);
 
-  const { invertCutSegments, setInvertCutSegments, simpleMode, toggleSimpleMode, exportConfirmEnabled, loopCurrentVideo, setLoopCurrentVideo } = useUserSettings();
+  const { invertCutSegments, setInvertCutSegments, simpleMode, toggleSimpleMode, exportConfirmEnabled, loopCurrentVideo, setLoopCurrentVideo, setLoopCurrentSegment } = useUserSettings();
 
   const codAssistButtonStyle = useMemo<CSSProperties>(() => ({
     display: 'inline-flex',
@@ -609,7 +609,7 @@ function BottomBar({
           />
         )}
 
-        <div role="button" onClick={() => togglePlay()} style={{ ...playStyle, margin: '0 .08em 0 .16em', background: primaryColor }}>
+        <div data-testid="play-toggle" role="button" onClick={() => togglePlay()} style={{ ...playStyle, margin: '0 .08em 0 .16em', background: primaryColor }}>
           <PlayPause style={{ fontSize: '.9em' }} />
         </div>
 
@@ -681,6 +681,7 @@ function BottomBar({
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
+            setLoopCurrentSegment(false);
             setLoopCurrentVideo((enabled) => !enabled);
           }}
           style={{
@@ -743,6 +744,7 @@ function BottomBar({
             </Select>
 
             <div
+              data-testid="playback-speed"
               ref={playbackRateRef}
               role="button"
               title={t('Playback rate. Right-click for speed options')}
@@ -842,6 +844,7 @@ function BottomBar({
           <div style={{ opacity: 0.75, padding: '.35em .45em', fontSize: 11 }}>{t('Playback speed')}</div>
           {[0.25, 0.5, 1, 1.25, 1.5, 2, 4].map((rate) => (
             <div
+              data-playback-rate={rate}
               key={rate}
               role="button"
               tabIndex={-1}

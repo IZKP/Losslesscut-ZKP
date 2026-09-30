@@ -94,8 +94,14 @@ export default function useUserSettingsRoot() {
   useEffect(() => safeSetConfig({ playbackVolume }), [playbackVolume]);
   const [autoPlayNextFolderPlaylistFile, setAutoPlayNextFolderPlaylistFile] = useState(safeGetConfigInitial('autoPlayNextFolderPlaylistFile'));
   useEffect(() => safeSetConfig({ autoPlayNextFolderPlaylistFile }), [autoPlayNextFolderPlaylistFile]);
+  const [autoAdvanceOnCurrentFileRemoved, setAutoAdvanceOnCurrentFileRemoved] = useState(safeGetConfigInitial('autoAdvanceOnCurrentFileRemoved'));
+  useEffect(() => safeSetConfig({ autoAdvanceOnCurrentFileRemoved }), [autoAdvanceOnCurrentFileRemoved]);
+  const [enablePlaybackCopyFallback, setEnablePlaybackCopyFallback] = useState(safeGetConfigInitial('enablePlaybackCopyFallback'));
+  useEffect(() => safeSetConfig({ enablePlaybackCopyFallback }), [enablePlaybackCopyFallback]);
   const [loopCurrentVideo, setLoopCurrentVideo] = useState(safeGetConfigInitial('loopCurrentVideo'));
   useEffect(() => safeSetConfig({ loopCurrentVideo }), [loopCurrentVideo]);
+  const [loopCurrentSegment, setLoopCurrentSegment] = useState(safeGetConfigInitial('loopCurrentSegment'));
+  useEffect(() => safeSetConfig({ loopCurrentSegment }), [loopCurrentSegment]);
   const [autoSaveProjectFile, setAutoSaveProjectFile] = useState(safeGetConfigInitial('autoSaveProjectFile'));
   useEffect(() => safeSetConfig({ autoSaveProjectFile }), [autoSaveProjectFile]);
   const [wheelSensitivity, setWheelSensitivity] = useState(safeGetConfigInitial('wheelSensitivity'));
@@ -255,7 +261,10 @@ export default function useUserSettingsRoot() {
     enableAskForFileOpenAction,
     playbackVolume,
     autoPlayNextFolderPlaylistFile,
+    autoAdvanceOnCurrentFileRemoved,
+    enablePlaybackCopyFallback,
     loopCurrentVideo,
+    loopCurrentSegment,
     autoSaveProjectFile,
     wheelSensitivity,
     waveformHeight,
@@ -335,7 +344,10 @@ export default function useUserSettingsRoot() {
     setEnableAskForFileOpenAction,
     setPlaybackVolume,
     setAutoPlayNextFolderPlaylistFile,
+    setAutoAdvanceOnCurrentFileRemoved,
+    setEnablePlaybackCopyFallback,
     setLoopCurrentVideo,
+    setLoopCurrentSegment,
     setAutoSaveProjectFile,
     setWheelSensitivity,
     setWaveformHeight,

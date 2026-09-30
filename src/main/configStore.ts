@@ -117,7 +117,10 @@ const defaults: Config = {
   enableAskForFileOpenAction: true,
   playbackVolume: 0.3, // so that we don't shock new users with loud volume
   autoPlayNextFolderPlaylistFile: true,
+  autoAdvanceOnCurrentFileRemoved: false,
+  enablePlaybackCopyFallback: false,
   loopCurrentVideo: false,
+  loopCurrentSegment: false,
   autoSaveProjectFile: true,
   wheelSensitivity: 0.2,
   waveformHeight: 40,

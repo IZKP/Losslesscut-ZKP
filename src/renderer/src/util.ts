@@ -30,6 +30,15 @@ export const trashFile = async (path: string) => ipcRenderer.invoke('tryTrashIte
 
 export const showItemInFolder = async (path: string) => ipcRenderer.invoke('showItemInFolder', path);
 
+export const createPlaybackStream = async (sourcePath: string) => ipcRenderer.invoke('createPlaybackStream', sourcePath) as Promise<{
+  token?: string,
+  url?: string,
+  errorCode?: string,
+  errorMessage?: string,
+}>;
+
+export const releasePlaybackStream = async (token: string) => ipcRenderer.invoke('releasePlaybackStream', token) as Promise<boolean>;
+
 export const appendDiagnosticLog = async (entry: Record<string, unknown>) => ipcRenderer.invoke('appendDiagnosticLog', entry);
 
 export const getDiagnosticLogPath = async () => ipcRenderer.invoke('getDiagnosticLogPath');

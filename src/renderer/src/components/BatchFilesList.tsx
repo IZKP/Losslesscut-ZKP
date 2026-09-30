@@ -11,7 +11,7 @@ import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
 
 import BatchFile from './BatchFile';
 import { controlsBackground, darkModeTransition, primaryColor } from '../colors';
-import type { BatchFile as BatchFileType } from '../types';
+import type { BatchFile as BatchFileType, FolderPlaylistSortMode } from '../types';
 import useUserSettings from '../hooks/useUserSettings';
 import { showItemInFolder } from '../util';
 
@@ -23,6 +23,41 @@ const iconStyle = {
   color: 'var(--gray-12)',
   cursor: 'pointer',
   padding: '.2em .3em',
+};
+
+const compareNames = (a: BatchFileType, b: BatchFileType) => a.name.localeCompare(b.name, 'en-US', { numeric: true });
+
+const compareOptionalNumber = (a: number | undefined, b: number | undefined, fallback: number) => {
+  if (a == null && b == null) return fallback;
+  if (a == null) return 1;
+  if (b == null) return -1;
+  return a - b || fallback;
+};
+
+function sortFiles(files: BatchFileType[], mode: Exclude<FolderPlaylistSortMode, 'explorer'>) {
+  return [...files].sort((a, b) => {
+    if (a.missing !== b.missing) return a.missing ? 1 : -1;
+    if (mode === 'name-desc') return -compareNames(a, b);
+    if (mode === 'mtime-desc') return -compareOptionalNumber(a.mtime, b.mtime, compareNames(a, b));
+    if (mode === 'mtime-asc') return compareOptionalNumber(a.mtime, b.mtime, compareNames(a, b));
+    if (mode === 'birthtime-desc') return -compareOptionalNumber(a.birthtime, b.birthtime, compareNames(a, b));
+    if (mode === 'birthtime-asc') return compareOptionalNumber(a.birthtime, b.birthtime, compareNames(a, b));
+    if (mode === 'size-desc') return -compareOptionalNumber(a.size, b.size, compareNames(a, b));
+    if (mode === 'size-asc') return compareOptionalNumber(a.size, b.size, compareNames(a, b));
+    return compareNames(a, b);
+  });
+}
+
+const folderSortLabels: Record<FolderPlaylistSortMode, string> = {
+  explorer: 'Follow File Explorer',
+  'name-asc': 'Name A-Z',
+  'name-desc': 'Name Z-A',
+  'mtime-desc': 'Date modified newest first',
+  'mtime-asc': 'Date modified oldest first',
+  'birthtime-desc': 'Date created newest first',
+  'birthtime-asc': 'Date created oldest first',
+  'size-desc': 'Size largest first',
+  'size-asc': 'Size smallest first',
 };
 
 function PlaylistFile({ path, index, name, isOpen, isSelected, missing, selectedPathsForDrag, onSelect, onAddToBatch }: {
@@ -85,7 +120,9 @@ function PlaylistFile({ path, index, name, isOpen, isSelected, missing, selected
   );
 }
 
-function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, width, batchFiles, setBatchFiles, onBatchFileSelect, batchListRemoveFile, closeBatch, onMergeFilesClick, onBatchConvertToSupportedFormatClick, onDrop, folderPlaylistFiles, onFolderPlaylistFileSelect, addFolderPlaylistFileToBatch, onDeleteFolderPlaylistFiles, onRenameFile }: {
+function BatchFilesList({ page, setPage, selectedBatchFiles, setSelectedBatchFiles, filePath, width, batchFiles, setBatchFiles, onBatchFileSelect, batchListRemoveFile, closeBatch, onMergeFilesClick, onBatchConvertToSupportedFormatClick, onDrop, folderPlaylistFiles, folderPlaylistSortMode, setFolderPlaylistSortMode, onFolderPlaylistFileSelect, addFolderPlaylistFileToBatch, onDeleteFolderPlaylistFiles, onRenameFile }: {
+  page: 'batch' | 'folder',
+  setPage: Dispatch<SetStateAction<'batch' | 'folder'>>,
   selectedBatchFiles: string[],
   setSelectedBatchFiles: Dispatch<SetStateAction<string[]>>,
   filePath: string | undefined,
@@ -99,6 +136,8 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   onBatchConvertToSupportedFormatClick: () => void,
   onDrop: DragEventHandler<HTMLDivElement>,
   folderPlaylistFiles: BatchFileType[],
+  folderPlaylistSortMode: FolderPlaylistSortMode,
+  setFolderPlaylistSortMode: (mode: FolderPlaylistSortMode) => void,
   onFolderPlaylistFileSelect: (path: string) => void,
   addFolderPlaylistFileToBatch: (path: string) => void,
   onDeleteFolderPlaylistFiles: (paths: string[]) => void,
@@ -107,7 +146,6 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
   const { t } = useTranslation();
   const { springAnimation, simpleMode } = useUserSettings();
 
-  const [page, setPage] = useState<'batch' | 'folder'>('batch');
   const [sortDesc, setSortDesc] = useState<boolean>();
   const [draggingId, setDraggingId] = useState<UniqueIdentifier | undefined>();
   const [activeGlow, setActiveGlow] = useState<'batch' | 'folder' | null>(null);
@@ -121,18 +159,68 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
 
   useEffect(() => {
     if (batchFiles.length === 0 && folderPlaylistFiles.length > 0) setPage('folder');
-  }, [batchFiles.length, folderPlaylistFiles.length]);
+  }, [batchFiles.length, folderPlaylistFiles.length, setPage]);
 
   const sortableList = batchFiles.map((batchFile) => ({ id: batchFile.path, batchFile }));
+  const sortBatchFiles = useCallback((mode: Exclude<FolderPlaylistSortMode, 'explorer'>) => {
+    setBatchFiles(sortFiles(batchFiles, mode));
+    setSortDesc(mode.endsWith('desc'));
+  }, [batchFiles, setBatchFiles]);
+
   const onSortClick = useCallback(() => {
+    if (page === 'folder') {
+      setFolderPlaylistSortMode(folderPlaylistSortMode === 'name-asc' ? 'name-desc' : 'name-asc');
+      return;
+    }
+
     const newSortDesc = sortDesc == null ? false : !sortDesc;
-    const sortedFiles = [...batchFiles];
-    const order = newSortDesc ? -1 : 1;
-    // natural language sort (numeric) https://github.com/mifi/lossless-cut/issues/844
-    sortedFiles.sort((a, b) => order * a.name.localeCompare(b.name, 'en-US', { numeric: true }));
-    setBatchFiles(sortedFiles);
-    setSortDesc(newSortDesc);
-  }, [batchFiles, setBatchFiles, sortDesc]);
+    sortBatchFiles(newSortDesc ? 'name-desc' : 'name-asc');
+  }, [folderPlaylistSortMode, page, setFolderPlaylistSortMode, sortBatchFiles, sortDesc]);
+
+  const onSortContextMenu = useCallback((ev: ReactMouseEvent) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const makeFolderItem = (mode: FolderPlaylistSortMode) => ({
+      label: folderSortLabels[mode],
+      type: 'checkbox' as const,
+      checked: folderPlaylistSortMode === mode,
+      click: () => setFolderPlaylistSortMode(mode),
+    });
+
+    const makeBatchItem = (mode: Exclude<FolderPlaylistSortMode, 'explorer'>) => ({
+      label: folderSortLabels[mode],
+      click: () => sortBatchFiles(mode),
+    });
+
+    remote.Menu.buildFromTemplate(page === 'folder' ? [
+      makeFolderItem('explorer'),
+      { type: 'separator' },
+      makeFolderItem('name-asc'),
+      makeFolderItem('name-desc'),
+      { type: 'separator' },
+      makeFolderItem('mtime-desc'),
+      makeFolderItem('mtime-asc'),
+      { type: 'separator' },
+      makeFolderItem('birthtime-desc'),
+      makeFolderItem('birthtime-asc'),
+      { type: 'separator' },
+      makeFolderItem('size-desc'),
+      makeFolderItem('size-asc'),
+    ] : [
+      makeBatchItem('name-asc'),
+      makeBatchItem('name-desc'),
+      { type: 'separator' },
+      makeBatchItem('mtime-desc'),
+      makeBatchItem('mtime-asc'),
+      { type: 'separator' },
+      makeBatchItem('birthtime-desc'),
+      makeBatchItem('birthtime-asc'),
+      { type: 'separator' },
+      makeBatchItem('size-desc'),
+      makeBatchItem('size-asc'),
+    ]).popup({ window: remote.getCurrentWindow() });
+  }, [folderPlaylistSortMode, page, setFolderPlaylistSortMode, sortBatchFiles]);
 
   const addFolderPlaylistFilesToBatch = useCallback((paths: string[]) => {
     evDedup(paths).forEach((path) => addFolderPlaylistFileToBatch(path));
@@ -420,7 +508,8 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
     ]).popup({ window: remote.getCurrentWindow() });
   }, [addFolderPlaylistFilesToBatch, deleteFolderSelection, folderPlaylistFiles, onRenameFile, selectedFolderFiles]);
 
-  const SortIcon = sortDesc ? FaSortAlphaDown : FaSortAlphaUp;
+  const folderSortDesc = ['name-desc', 'mtime-desc', 'birthtime-desc', 'size-desc'].includes(folderPlaylistSortMode);
+  const SortIcon = (page === 'folder' ? folderSortDesc : sortDesc) ? FaSortAlphaDown : FaSortAlphaUp;
 
   const sensors = useSensors(useSensor(PointerSensor, {
     activationConstraint: {
@@ -550,12 +639,12 @@ function BatchFilesList({ selectedBatchFiles, setSelectedBatchFiles, filePath, w
           {`Folder playlist${folderPlaylistFiles.length > 0 ? ` (${folderPlaylistFiles.length})` : ''}`}
         </button>
         <div style={{ flexGrow: 1, minWidth: 4 }} />
-        {page === 'batch' && (
+        {(page === 'batch' || page === 'folder') && (
           <>
-            <FaHatWizard role="button" title={`${t('Convert to supported format')}...`} style={iconStyle} onClick={onBatchConvertToSupportedFormatClick} />
-            <SortIcon role="button" title={t('Sort items')} style={iconStyle} onClick={onSortClick} />
-            <AiOutlineMergeCells className={simpleMode ? 'export-animation' : undefined} role="button" title={`${t('Merge/concatenate files')}...`} style={{ ...iconStyle, color: 'white', background: primaryColor, borderRadius: '.5em' }} onClick={onMergeFilesClick} />
-            <FaTimes role="button" title={t('Close batch')} style={{ ...iconStyle, fontSize: '1.1em', color: 'var(--gray-11)' }} onClick={closeBatch} />
+            {page === 'batch' && <FaHatWizard role="button" title={`${t('Convert to supported format')}...`} style={iconStyle} onClick={onBatchConvertToSupportedFormatClick} />}
+            <SortIcon role="button" title={page === 'folder' ? `Sort items: ${folderSortLabels[folderPlaylistSortMode]}` : t('Sort items')} style={iconStyle} onClick={onSortClick} onContextMenu={onSortContextMenu} />
+            {page === 'batch' && <AiOutlineMergeCells className={simpleMode ? 'export-animation' : undefined} role="button" title={`${t('Merge/concatenate files')}...`} style={{ ...iconStyle, color: 'white', background: primaryColor, borderRadius: '.5em' }} onClick={onMergeFilesClick} />}
+            {page === 'batch' && <FaTimes role="button" title={t('Close batch')} style={{ ...iconStyle, fontSize: '1.1em', color: 'var(--gray-11)' }} onClick={closeBatch} />}
           </>
         )}
       </div>
