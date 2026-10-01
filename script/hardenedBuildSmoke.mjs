@@ -62,8 +62,7 @@ try {
   checks.ExportEventReceived = result.paths?.length === 1;
   if (!checks.ExportEventReceived) throw new Error('Export completion was unsuccessful');
   checks.BrowserOriginRejected = (await fetch(`${base}/api/action/pause`, { method: 'POST', headers: { Origin: 'http://untrusted.example' } })).status === 403;
-} catch (error) { failure = error.stack ?? error.message; }
-finally {
+} catch (error) { failure = error.stack ?? error.message; } finally {
   child.kill();
   await closed;
 }

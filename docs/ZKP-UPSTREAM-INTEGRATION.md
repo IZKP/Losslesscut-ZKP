@@ -22,8 +22,8 @@ This branch includes the full newer local source checkpoint, not just the 11 com
 2. Completed: full pinned master integration and conflict resolution, including newer local buffering work.
 3. Completed: restore hardware decoding, source checks, B-frame preservation, HTTP export events, and their validation.
 4. Completed: preserve custom player adoption/streaming, directory watcher, batch/folder navigation, loops, output browser, settings, and Windows identity.
-5. In progress: hidden runtime/export tests, real-file performance comparisons, and Windows artifact validation.
-6. Pending: final separate hardened test build and handoff. No installation, upstream push, release publication, or merge into `ZKP-Custom` is authorized by this integration.
+5. Completed: hidden runtime/export/assisted-playback tests, real-file measurements, and Windows artifact validation.
+6. Completed: separate hardened Windows test build and handoff. No installation, upstream push, release publication, or merge into `ZKP-Custom` was performed.
 
 ## Features Brought Over
 
@@ -67,10 +67,49 @@ Initial hardware measurements are recorded in `D:\Codex\LosslessCut-Upstream-Int
 - The diagnostic build alone enables the main-process inspector for hidden Playwright tests. The final test build retains upstream fuses: no RunAsNode, Node options, or CLI inspector; embedded ASAR integrity and ASAR-only loading enabled.
 - Renderer Node integration/remote access remain legacy architecture. Fuse hardening is not represented as full renderer sandboxing.
 
-## Evidence and Remaining Work
+## Validation Results
 
-- TypeScript checks have passed during integration; final checks will be recorded after runtime fixes.
-- 107 unit tests currently pass, including new event lifecycle, decoder fallback, original chapter duration/offset, playlist-order, and external-URL tests.
-- The hidden synthetic playback runner passed warmed-player adoption, speed changes/seeking, source moves, watcher additions, and no false playback error toasts. A timer-based poll replaces hidden-window animation-frame polling in timing checks.
-- Real-file baseline/integration comparisons, persisted loop/COD-marker interactions, export/event checks, software-preview fallback, final fuses/icon verification, and the hardened launch smoke test remain to be completed.
-- Detailed COD OCR accuracy testing and visible owner acceptance (particularly fullscreen and unusual codec/GPU combinations) are deferred.
+- Final TypeScript check passes with no errors. All 107 unit tests pass.
+- New integration helpers and test scripts pass scoped ESLint. Whole-repository lint is not clean: a normalized report recorded 533 mostly custom/style errors before scoped fixes. This is not counted as a passing check.
+- Hidden synthetic playback checks pass player adoption, speed changes/seeking, moved-source playback, watcher additions, and no false playback failure toasts.
+- 20 broader runtime checks pass: both COD marker kinds and solid colors, normal click versus Remove Mode, marker persistence, segment loop/speed and persistence on file switches, Host/Origin rejection, event cancellation/delivery, nested export-folder creation, four-track exports, expected duration, missing-source blocking, and retained folder list.
+- Assisted HEVC passes decoded-picture rendering, 2x playback, seek/resume, original-source indexing, and a deliberately unsupported decoder falling back to software. This test exposed and fixed a changing error callback that restarted FFmpeg every playback-time update.
+- Missing sources now show their actual user-facing error instead of advice about changing container format.
+- Protected-build smoke passes all five fuse checks, launch with deliberately invalid Node options/RunAsNode environment variables, initial decoding, export events, and Origin rejection.
+- Embedded Windows icon matches the generated LosslessCut icon. Executable version/description and all 114 distribution-file hashes were recorded.
+- 131 original source/index/build hashes still match the checkpoint. Original branch and HEAD remain unchanged.
+- The test build receives a copy of the latest preferences: 72 keybindings, 45 saved output folders, 200 COD marker-file entries, and Local Storage. Installed settings are never rewritten.
+
+## Real-File Performance
+
+The initial J: recordings were moved during normal user work, so that attempted comparison is explicitly invalid, not an app failure. A remaining real 1.92 GB H.264/four-track recording was copied read-only into three isolated full-length benchmark files. Both binaries ran from C: NVMe with the same sources/settings and timer-based ready-state checks.
+
+| Measurement | Existing Build | Integrated Diagnostic Build |
+| --- | ---: | ---: |
+| Cold startup to decoded frame | 13,796 ms | 17,165 ms |
+| Forward warmed switches, four samples | 207-286 ms | 292-661 ms |
+| Return to an unprepared file, two samples | 803-2,415 ms | 1,182-5,753 ms |
+| Whole-app working set, before/after | about 1.03/1.11 GB | about 1.16/1.17 GB |
+| False playback toasts / uncaught exceptions | 0 / 0 | 0 / 0 |
+
+These small, sequential samples were taken on a memory-constrained live machine, not in a controlled lab. They **do not establish a general native-playback speedup**; the newer runtime was slower in this cohort, particularly for uncached targets. Reliable fixes include retained buffering, no repeated directory scan per file switch, corrected assisted-playback lifecycle, source/index matching, and bounded caching. Native cold/arbitrary-file latency remains a follow-up before promotion.
+
+## Build and Recovery
+
+- Windows test executable: `C:\Users\zkpea\Documents\Codex\LosslessCut-Upstream-Test\Windows Test\LosslessCut ZKP Upstream Test.exe`.
+- It uses its own Windows identity/profile and portable `config.json`. The normal package retains `com.zkp.losslesscut` and `LosslessCut ZKP`.
+- Inspector-enabled diagnostics remain under `D:\Codex\LosslessCut-Upstream-Integration\diagnostic-build`; the delivered Windows Test build has the inspector disabled.
+- Integration merge: `b1f8824136ec993f6600fb082a952a647d8c68c6`, with parents `d0f7b43e` (complete local checkpoint) and pinned `70f2663a`.
+- Artifact/preservation results: `D:\Codex\LosslessCut-Upstream-Integration\reports`.
+- Runtime reports: `D:\Codex\LosslessCut-Upstream-Integration\temp`, in `llc-integration-smoke-`, `llc-assisted-smoke-`, and `llc-hardened-smoke-` directories.
+- No GitHub push, publication, installation, registry association change, or merge into `ZKP-Custom` occurred.
+
+## Remaining Acceptance
+
+- Detailed COD OCR accuracy is deferred as requested.
+- Visible fullscreen/hover and exhaustive output-browser drag/reorder acceptance still need owner checks; no visible desktop automation was used.
+- Other GPUs, drivers, codecs/bit depths/HDR, unusual audio layouts, and every smart-cut/container combination are not runtime-validated.
+- Crop/aspect metadata support varies by player and is not destructive pixel cropping.
+- GPU encoding was not introduced or benchmarked.
+- Whole-repo lint/peer-warning cleanup and cold/native-file performance remain follow-ups.
+- The build is unsigned and may receive a SmartScreen warning. It is a test candidate, not an installed replacement.
