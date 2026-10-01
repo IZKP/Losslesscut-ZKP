@@ -169,11 +169,8 @@ const CommandedTime = memo(
 
 const timelineHeight = 36;
 
-const timeWrapperStyle: CSSProperties = { height: timelineHeight };
-
 function Timeline({
   fileDurationNonZero,
-  startTimeOffset,
   playerTime,
   commandedTime,
   relevantTime,
@@ -197,7 +194,6 @@ function Timeline({
   currentCutSeg,
   inverseCutSegments = [],
   formatTimecode,
-  formatTimeAndFrames,
   waveforms = [],
   overviewWaveform,
   shouldShowWaveform,
@@ -214,12 +210,11 @@ function Timeline({
   waveformEnabled,
   waveformHeight,
   showThumbnails,
-  playing,
-  isFileOpened,
   onWheel,
   commandedTimeRef,
   darkMode,
   setCutTime,
+  setHoveringTime,
 }: {
   fileDurationNonZero: number;
   startTimeOffset: number;
@@ -246,7 +241,6 @@ function Timeline({
   currentCutSeg: StateSegment | undefined;
   inverseCutSegments: InverseCutSegment[];
   formatTimecode: FormatTimecode;
-  formatTimeAndFrames: (a: number) => string;
   waveforms: WaveformSlice[];
   overviewWaveform: OverviewWaveform | undefined;
   shouldShowWaveform: boolean;
@@ -269,6 +263,7 @@ function Timeline({
   commandedTimeRef: MutableRefObject<number>;
   darkMode: boolean;
   setCutTime: UseSegments["setCutTime"];
+  setHoveringTime: (time: number | undefined) => void;
 }) {
   const { t } = useTranslation();
 
@@ -277,10 +272,9 @@ function Timeline({
 
   const timelineScrollerRef = useRef<HTMLDivElement>(null);
   const timelineScrollerSkipEventRef = useRef<boolean>(false);
-  const timelineScrollerSkipEventDebounce = useRef<() => void>();
+  const timelineScrollerSkipEventDebounce = useRef<() => void>(undefined);
   const timelineWrapperRef = useRef<HTMLDivElement>(null);
 
-  const [hoveringTime, setHoveringTime] = useState<number>();
   const [timelineSegmentContextMenu, setTimelineSegmentContextMenu] = useState<{
     x: number;
     y: number;
@@ -291,15 +285,6 @@ function Timeline({
     Set<StateSegment["segId"]>
   >(() => new Set());
   const ctrlKeyDownRef = useRef(false);
-
-  const displayTime =
-    (hoveringTime != null && isFileOpened && !playing
-      ? hoveringTime
-      : relevantTime) + startTimeOffset;
-  const displayTimePercent = useMemo(
-    () => `${Math.round((displayTime / fileDurationNonZero) * 100)}%`,
-    [displayTime, fileDurationNonZero],
-  );
 
   const isZoomed = zoom > 1;
 
@@ -369,7 +354,7 @@ function Timeline({
     if (pos != null && timelineScrollerRef.current)
       return pos * zoom * timelineScrollerRef.current!.offsetWidth;
     return undefined;
-  }, [calculateTimelinePos, relevantTime, zoom]);
+  }, [fileDurationNonZero, relevantTime, zoom]);
 
   const calcZoomWindowStartTime = useCallback(
     () =>
@@ -489,11 +474,11 @@ function Timeline({
     [fileDurationNonZero],
   );
 
-  const mouseDownRef = useRef<unknown>();
+  const mouseDownRef = useRef<unknown>(undefined);
 
   useEffect(() => {
     setHoveringTime(undefined);
-  }, [relevantTime]);
+  }, [relevantTime, setHoveringTime]);
 
   // for performance
   const currentCutSegRef = useRef<StateSegment | undefined>(currentCutSeg);
@@ -517,7 +502,7 @@ function Timeline({
         };
       }
     | undefined
-  >();
+  >(undefined);
 
   const onMouseDown = useCallback<MouseEventHandler<HTMLElement>>(
     (e) => {
@@ -672,29 +657,8 @@ function Timeline({
     ],
   );
 
-  const timeRef = useRef<HTMLDivElement>(null);
-  const timeFadeTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
-
   const onMouseMove = useCallback<MouseEventHandler<HTMLDivElement>>(
     (e) => {
-      // need to manually check, because we cannot use css :hover when pointer-events: none
-      // and we need pointer-events: none on time because we want to be able to click through it to segments behind (and they are not parent)
-      const rect = timeRef.current?.getBoundingClientRect();
-      const isInBounds =
-        rect &&
-        e.clientX >= rect.left &&
-        e.clientX <= rect.right &&
-        e.clientY >= rect.top &&
-        e.clientY <= rect.bottom;
-      const showHide = (show: boolean) =>
-        timeRef.current?.style.setProperty("opacity", show ? "0.2" : "1");
-      if (isInBounds != null) showHide(isInBounds);
-      // console.log('isInBounds', isInBounds);
-
-      // https://github.com/mifi/lossless-cut/issues/2592#issuecomment-3476211496
-      if (timeFadeTimeoutRef.current) clearTimeout(timeFadeTimeoutRef.current);
-      timeFadeTimeoutRef.current = setTimeout(() => showHide(false), 1000);
-
       if (!mouseDownRef.current) {
         // no button pressed
         setHoveringTime(getMouseTimelinePos(e.nativeEvent));
@@ -704,7 +668,7 @@ function Timeline({
     [getMouseTimelinePos],
   );
 
-  const onMouseOut = useCallback(() => setHoveringTime(undefined), []);
+  const onMouseOut = useCallback(() => setHoveringTime(undefined), [setHoveringTime]);
 
   const closeTimelineSegmentContextMenu = useCallback(
     () => setTimelineSegmentContextMenu(undefined),
@@ -1276,6 +1240,8 @@ function Timeline({
                 <button
                   type="button"
                   key={`cod-${type}-marker-${time}`}
+                  data-cod-marker={type}
+                  data-marker-time={time}
                   title={
                     codDeathMarkerRemoveMode
                       ? t(isFinalKillcam ? "Remove COD Assist final killcam marker" : "Remove COD Assist death marker")
@@ -1323,13 +1289,6 @@ function Timeline({
           {commandedTimePercent !== undefined && (
             <CommandedTime commandedTimePercent={commandedTimePercent} />
           )}
-        </div>
-      </div>
-
-      <div style={timeWrapperStyle} className={styles["time-wrapper"]}>
-        <div className={styles["time"]} ref={timeRef}>
-          {formatTimeAndFrames(displayTime)}
-          {isZoomed ? ` ${displayTimePercent}` : ""}
         </div>
       </div>
 

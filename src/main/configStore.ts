@@ -26,8 +26,8 @@ const defaultKeyBindings: KeyBinding[] = [
   { keys: 'Comma', action: 'seekPreviousFrame' },
   { keys: 'Period', action: 'seekNextFrame' },
   { keys: 'KeyC', action: 'captureSnapshot' },
-  { keys: 'ControlLeft+KeyC', action: 'copySegmentsToClipboard' },
-  { keys: 'MetaLeft+KeyC', action: 'copySegmentsToClipboard' },
+  { keys: 'ControlLeft+AltLeft+KeyC', action: 'copySegmentsToClipboard' },
+  { keys: 'MetaLeft+AltLeft+KeyC', action: 'copySegmentsToClipboard' },
   { keys: 'ShiftLeft+KeyC', action: 'captureSnapshotToClipboard' },
 
   { keys: 'KeyI', action: 'setCutStart' },
@@ -182,6 +182,7 @@ const defaults: Config = {
   thumbnailsEnabled: false,
   keyframesEnabled: true,
   reducedMotion: 'user',
+  ffmpegHwaccel: 'none',
 };
 
 const configFileName = 'config.json'; // note: this is also hard-coded inside electron-store
@@ -240,7 +241,7 @@ async function tryCreateStore({ customStoragePath }: { customStoragePath: string
 
 let customStoragePath: string | undefined;
 
-export const getConfigPath = () => customStoragePath ?? join(app.getPath('userData'), configFileName); // custom path, or default used by electron-store
+export const getConfigPath = () => join(customStoragePath ?? app.getPath('userData'), configFileName); // custom path, or default used by electron-store
 
 async function tryBackupConfigFile(oldConfigVersion: number, appVersion: string) {
   try {

@@ -121,6 +121,7 @@ async function run() {
 
     const settings = {
       allowMultipleInstances: true,
+      zkpLegacyKeyBindingsImported: true,
       autoSaveProjectFile: false,
       autoPlayNextFolderPlaylistFile: false,
       autoAdvanceOnCurrentFileRemoved: false,
@@ -154,6 +155,8 @@ async function run() {
       consoleMessages.push({ source: 'main', type: message.type(), text: message.text() });
     });
     const page = await electronApp.firstWindow({ timeout: 30000 });
+    // A hidden Chromium window can throttle animation frames; poll state on a timer for reliable timings.
+    const waitForFunction = (fn, arg) => page.waitForFunction(fn, arg, { polling: 25 });
     page.setDefaultTimeout(30000);
     page.on('console', (message) => {
       if (message.type() === 'warning' || message.type() === 'error') {
@@ -163,18 +166,18 @@ async function run() {
     page.on('pageerror', (err) => consoleMessages.push({ source: 'renderer', type: 'pageerror', text: err.stack ?? err.message }));
     userDataPath = await electronApp.evaluate(({ app }) => app.getPath('userData'));
 
-    await page.waitForFunction((expectedTitle) => document.title.includes(expectedTitle), basename(clipA));
+    await waitForFunction((expectedTitle) => document.title.includes(expectedTitle), basename(clipA));
     timings.windowReadyMs = Math.round(performance.now() - launchStartedAt);
 
     const mainVideo = page.getByTestId('main-video');
     await mainVideo.waitFor({ state: 'attached' });
-    await page.waitForFunction(() => {
+    await waitForFunction(() => {
       const video = document.querySelector('[data-testid="main-video"]');
       return video?.tagName === 'VIDEO' && video.readyState >= 2 && video.duration > 0;
     });
     timings.videoReadyMs = Math.round(performance.now() - launchStartedAt);
 
-    await page.waitForFunction(() => document.querySelectorAll('[data-folder-row="true"]').length === 3);
+    await waitForFunction(() => document.querySelectorAll('[data-folder-row="true"]').length === 3);
     recordAssertion('Initial folder playlist contains generated fixtures', true, { rowCount: 3 });
 
     // A,C,B deliberately differs from the folder's A,B,C order.
@@ -188,7 +191,7 @@ async function run() {
     const batchQueue = batchQueues.at(-1) ?? '';
     recordAssertion('Batch preloads follow custom A,C,B order', batchQueue.indexOf('diagnostic-c.mp4') >= 0 && batchQueue.indexOf('diagnostic-c.mp4') < batchQueue.indexOf('diagnostic-b.mp4'), { batchQueue });
     await page.getByRole('button', { name: /^Folder playlist/ }).dispatchEvent('click');
-    await page.waitForFunction(() => document.querySelectorAll('[data-folder-row="true"]').length === 3);
+    await waitForFunction(() => document.querySelectorAll('[data-folder-row="true"]').length === 3);
 
     const initialPlaybackState = await mainVideo.evaluate((video) => ({ currentTime: video.currentTime, paused: video.paused }));
     if (initialPlaybackState.paused) await page.getByTestId('play-toggle').click({ force: true });
@@ -199,7 +202,7 @@ async function run() {
 
     await page.getByTestId('playback-speed').click({ button: 'right', force: true });
     await page.locator('[data-playback-rate="2"]').click({ force: true });
-    await page.waitForFunction(() => {
+    await waitForFunction(() => {
       const video = document.querySelector('[data-testid="main-video"]');
       return video?.tagName === 'VIDEO' && Math.abs(video.playbackRate - 2) < 0.01 && !video.paused;
     });
@@ -213,16 +216,16 @@ async function run() {
     const captureCountBeforeSwitch = Number(await transitionCover.getAttribute('data-capture-count'));
     const clipBRow = page.locator('[data-folder-row="true"]').filter({ hasText: basename(clipB) });
     await clipBRow.locator('[role="button"]').first().click({ force: true });
-    await page.waitForFunction((previousCount) => Number(document.querySelector('[data-testid="video-transition-cover"]')?.dataset.captureCount) > previousCount, captureCountBeforeSwitch);
+    await waitForFunction((previousCount) => Number(document.querySelector('[data-testid="video-transition-cover"]')?.dataset.captureCount) > previousCount, captureCountBeforeSwitch);
     const transitionCoverState = await transitionCover.evaluate((canvas) => ({
       captureCount: Number(canvas.dataset.captureCount),
       width: Number(canvas.dataset.capturedWidth),
       height: Number(canvas.dataset.capturedHeight),
       visible: canvas.dataset.visible,
     }));
-    await page.waitForFunction((expectedTitle) => document.title.includes(expectedTitle), basename(clipB));
+    await waitForFunction((expectedTitle) => document.title.includes(expectedTitle), basename(clipB));
     timings.fileSwitchStateCommitMs = Math.round(performance.now() - switchStartedAt);
-    await page.waitForFunction(() => {
+    await waitForFunction(() => {
       const video = document.querySelector('[data-testid="main-video"]');
       const cover = document.querySelector('[data-testid="video-transition-cover"]');
       return video?.tagName === 'VIDEO' && video.readyState >= 2 && cover?.dataset.visible === 'false';
@@ -233,7 +236,7 @@ async function run() {
     const commitTimings = [...switchLog.matchAll(/stage: 'state-committed',[\s\S]*?totalMs: (\d+)/g)];
     timings.loggedStateCommitMs = Number(commitTimings.at(-1)?.[1]);
     recordAssertion('File switch state commits promptly', timings.loggedStateCommitMs < 300, { loggedStateCommitMs: timings.loggedStateCommitMs, observedMs: timings.fileSwitchStateCommitMs });
-    recordAssertion('Cold four-track decode stays within budget', timings.fileSwitchReadyMs < 1500, { fileSwitchReadyMs: timings.fileSwitchReadyMs });
+    recordAssertion('Buffered four-track switch stays within budget', timings.fileSwitchReadyMs < 1500, { fileSwitchReadyMs: timings.fileSwitchReadyMs });
     const playbackFailureToastCount = await page.getByText('Unable to playback this file', { exact: false }).count();
     recordAssertion('File switch shows no false playback failure toast', playbackFailureToastCount === 0, { playbackFailureToastCount });
 
@@ -246,7 +249,7 @@ async function run() {
 
     const beforeMoveTime = await mainVideo.evaluate((video) => video.currentTime);
     await rename(clipB, join(movedDir, basename(clipB)));
-    await page.waitForFunction((removedPath) => {
+    await waitForFunction((removedPath) => {
       const row = [...document.querySelectorAll('[data-folder-row="true"]')]
         .find((candidate) => candidate.dataset.path === removedPath);
       return row?.querySelector('[title*="File moved or missing"]') != null;
@@ -256,7 +259,7 @@ async function run() {
     recordAssertion('Moved current file remains playable from the open stream', !afterMoveState.paused && afterMoveState.currentTime > beforeMoveTime + 0.35 && afterMoveState.error == null, { beforeMoveTime, afterMoveState });
 
     await copyFile(clipC, clipD);
-    await page.waitForFunction((addedPath) => [...document.querySelectorAll('[data-folder-row="true"]')]
+    await waitForFunction((addedPath) => [...document.querySelectorAll('[data-folder-row="true"]')]
       .some((row) => row.dataset.path === addedPath), clipD);
     const finalRowCount = await page.locator('[data-folder-row="true"]').count();
     recordAssertion('Filesystem watcher adds new videos without polling', finalRowCount === 4, { finalRowCount });
@@ -321,6 +324,7 @@ async function run() {
     },
   };
   await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  assert(dirname(resolve(runRoot)) === resolve(tmpdir()) && basename(runRoot).startsWith('llc-headless-run-'), 'Refusing to remove an unexpected diagnostics directory');
   await rm(runRoot, { recursive: true, force: true });
 
   process.stdout.write(`${JSON.stringify({ passed: report.passed, reportPath, timings, logMetrics, failure }, null, 2)}\n`);

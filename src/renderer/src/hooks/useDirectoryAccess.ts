@@ -5,12 +5,12 @@ import invariant from 'tiny-invariant';
 import { getOutDir, getFileDir, checkDirWriteAccess, isMasBuild } from '../util';
 import { askForOutDir, askForInputDir } from '../dialogs';
 import { errorToast } from '../swal';
-import { DirectoryAccessDeclinedError } from '../../errors';
+import { DirectoryAccessDeclinedError, UserFacingError } from '../../errors';
 import mainApi from '../mainApi';
 // import isDev from '../isDev';
 
 
-const { lstat } = window.require('fs/promises');
+const { stat, mkdir } = window.require('node:fs/promises');
 
 
 // MacOS App Store sandbox doesn't allow reading/writing anywhere,
@@ -62,12 +62,13 @@ export default function useDirectoryAccess({ setCustomOutDir }: { setCustomOutDi
     // we might need to change the output directory if the user chooses to give us a different one.
     let newCustomOutDir = outDir;
 
-    if (newCustomOutDir) {
-      // Reset if working directory doesn't exist anymore
-      const customOutDirExists = (await mainApi.pathExists(newCustomOutDir)) && (await lstat(newCustomOutDir)).isDirectory();
-      if (!customOutDirExists) {
-        setCustomOutDir(undefined);
-        newCustomOutDir = undefined;
+    if (newCustomOutDir && !masMode) {
+      try {
+        if (!(await mainApi.pathExists(newCustomOutDir))) await mkdir(newCustomOutDir, { recursive: true });
+        if (!(await stat(newCustomOutDir)).isDirectory()) throw new Error('Not a directory');
+      } catch (err) {
+        console.error('Output directory is unavailable', newCustomOutDir, err);
+        throw new UserFacingError(i18n.t('The selected output folder is unavailable. Check that the drive is connected or choose another output folder.'));
       }
     }
 
@@ -88,7 +89,6 @@ export default function useDirectoryAccess({ setCustomOutDir }: { setCustomOutDi
         newCustomOutDir = newOutDir;
       } else {
         errorToast(i18n.t('You have no write access to the directory of this file, please select a custom working dir'));
-        setCustomOutDir(undefined);
         throw new DirectoryAccessDeclinedError();
       }
     }

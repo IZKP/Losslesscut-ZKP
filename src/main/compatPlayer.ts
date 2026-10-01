@@ -10,15 +10,15 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
 
   const abort = () => abortController.abort();
 
-  async function attemptCreateProcess({ forceColorspace }: { forceColorspace?: boolean } = {}) {
-    const { videoStreamIndex, audioStreamIndexes, seekTo } = params;
+  async function attemptCreateProcess({ forceColorspace, ffmpegHwaccel = params.ffmpegHwaccel }: { forceColorspace?: boolean, ffmpegHwaccel?: typeof params.ffmpegHwaccel } = {}) {
+    const { videoStreamIndex, audioStreams, seekTo } = params;
 
-    logger.info('Starting preview process', { videoStreamIndex, audioStreamIndexes, seekTo });
-    const process = createMediaSourceProcess({ ...params, forceColorspace });
+    logger.info('Starting preview process', { videoStreamIndex, audioStreams, seekTo });
+    const process = createMediaSourceProcess({ ...params, forceColorspace, ffmpegHwaccel });
 
     // eslint-disable-next-line unicorn/prefer-add-event-listener
     abortController.signal.onabort = () => {
-      logger.info('Aborting preview process', { videoStreamIndex, audioStreamIndexes, seekTo });
+      logger.info('Aborting preview process', { videoStreamIndex, audioStreams, seekTo });
       process.kill('SIGKILL');
     };
 
@@ -99,7 +99,16 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
     promise: (async () => {
       try {
         return await attemptCreateProcess();
-      } catch (err) {
+      } catch (initialError) {
+        let err = initialError;
+        if (!abortController.signal.aborted && params.ffmpegHwaccel !== 'none') {
+          logger.warn('Hardware preview decoding failed; retrying on the CPU');
+          try {
+            return await attemptCreateProcess({ ffmpegHwaccel: 'none' });
+          } catch (softwareError) {
+            err = softwareError;
+          }
+        }
         if (abortController.signal.aborted) {
           return undefined;
         }
@@ -107,7 +116,7 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
           logger.warn('Media source process failed due to unsupported colorspace, retrying with forced colorspace conversion');
 
           try {
-            return await attemptCreateProcess({ forceColorspace: true });
+            return await attemptCreateProcess({ forceColorspace: true, ffmpegHwaccel: 'none' });
           } catch (err2) {
             if (abortController.signal.aborted) {
               return undefined;

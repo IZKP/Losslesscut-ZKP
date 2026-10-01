@@ -6,14 +6,14 @@ import type { SavedOutputFolder } from '../../../common/types';
 
 import useUserSettings from '../hooks/useUserSettings';
 import getSwal, { errorToast } from '../swal';
+import mainApi from '../mainApi';
 import { appendDiagnosticLog } from '../util';
 
 const defaultSavedGroup = 'General';
 const newGroupMagicValue = '__new_group__';
 const rootGroupMagicValue = '__root_group__';
 const groupPathSeparator = ' / ';
-const { basename, dirname, parse: parsePath, sep: pathSep } = window.require('path');
-const { clipboard, shell } = window.require('electron');
+const { basename, dirname, parse: parsePath, sep: pathSep } = window.require('node:path');
 
 type DragTarget = { type: 'group', group: string } | { type: 'folder', id: string, group: string };
 type ContextMenuPayload = { type: 'group', group: string } | { type: 'folder', item: SavedOutputFolder };
@@ -549,20 +549,20 @@ export default function OutDirSelector({ outputDir, style }: { outputDir: string
   }, [pickGroup, setSavedCustomOutDirs, t]);
 
   const copyPath = useCallback((path: string) => {
-    clipboard.writeText(path);
+    mainApi.writeClipboardText(path);
     getSwal().toast.fire({ title: t('Copied path') });
     setContextMenu(undefined);
     setMenuOpen(true);
   }, [t]);
 
   const openPath = useCallback((path: string) => {
-    void shell.openPath(path);
+    void mainApi.openPath(path);
     setContextMenu(undefined);
     setMenuOpen(true);
   }, []);
 
   const showInFolder = useCallback((path: string) => {
-    shell.showItemInFolder(path);
+    mainApi.showItemInFolder(path);
     setContextMenu(undefined);
     setMenuOpen(true);
   }, []);

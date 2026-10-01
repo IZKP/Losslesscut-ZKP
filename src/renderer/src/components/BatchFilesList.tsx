@@ -150,11 +150,11 @@ function BatchFilesList({ page, setPage, selectedBatchFiles, setSelectedBatchFil
   const [draggingId, setDraggingId] = useState<UniqueIdentifier | undefined>();
   const [activeGlow, setActiveGlow] = useState<'batch' | 'folder' | null>(null);
   const [selectedFolderFiles, setSelectedFolderFiles] = useState<string[]>([]);
-  const lastSelectedFolderPathRef = useRef<string>();
+  const lastSelectedFolderPathRef = useRef<string>(undefined);
   const [dragSelectionRect, setDragSelectionRect] = useState<{ left: number, top: number, width: number, height: number }>();
   const batchListRef = useRef<HTMLDivElement | null>(null);
-  const lastSelectedBatchPathRef = useRef<string>();
-  const dragSelectionRef = useRef<{ startX: number, startY: number, baseSelection: string[], active: boolean }>();
+  const lastSelectedBatchPathRef = useRef<string>(undefined);
+  const dragSelectionRef = useRef<{ startX: number, startY: number, baseSelection: string[], active: boolean }>(undefined);
   const suppressClickAfterDragRef = useRef(false);
 
   useEffect(() => {

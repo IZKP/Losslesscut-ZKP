@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { access } from 'node:fs/promises';
 import readline from 'node:readline';
 import stringToStream from 'string-to-stream';
 import type { Options as ExecaOptions, ResultPromise } from 'execa';
@@ -9,13 +10,15 @@ import type { Readable } from 'node:stream';
 import { app, clipboard, nativeImage } from 'electron';
 
 import { platform, arch, isWindows, isLinux } from './util.js';
-import type { CaptureFormat, Waveform } from '../common/types.js';
+import type { AudioStreamInfo, CaptureFormat, FfmpegHwAccel } from '../common/types.js';
 import type { FFprobeFormat } from '../common/ffprobe.js';
 import isDev from './isDev.js';
 import logger from './logger.js';
+import { withSoftwareDecodeFallback } from '../common/decodeFallback.js';
 import { parseFfmpegProgressLine } from './progress.js';
-import { parseFfprobeDuration } from '../common/util.js';
+import { formatFfmpegNumber, getFixChannelLayoutFilter, getHwaccelArgs, parseFfprobeDuration } from '../common/util.js';
 import { getFfmpegJpegQuality } from './ffmpegUtil.js';
+import { throwIfDisabledNetworking } from './networking.js';
 
 
 // cannot use process.kill: https://github.com/sindresorhus/execa/issues/1177
@@ -41,11 +44,13 @@ function escapeCliArg(arg: string) {
   return /[^\w-]/.test(arg) ? `'${String(arg).replaceAll("'", '\'"\'"\'')}'` : arg;
 }
 
-export function getFfCommandLine(cmd: string, args: readonly string[]) {
+export type FfCommand = 'ffmpeg' | 'ffprobe';
+
+export function getFfCommandLine(cmd: FfCommand, args: readonly string[]) {
   return `${cmd} ${args.map((arg) => escapeCliArg(arg)).join(' ')}`;
 }
 
-function getFfPath(cmd: string) {
+function getFfPath(cmd: FfCommand) {
   const exeName = isWindows ? `${cmd}.exe` : cmd;
 
   if (customFfPath) return join(customFfPath, exeName);
@@ -55,10 +60,21 @@ function getFfPath(cmd: string) {
   }
 
   // local dev
-  const components = ['ffmpeg', `${platform}-${arch}`];
-  if (isWindows || isLinux) components.push('lib');
-  components.push(exeName);
-  return join(...components);
+  return join(
+    'ffmpeg',
+    `${platform}-${arch}`,
+    ...(isWindows || isLinux ? ['lib'] : []),
+    exeName,
+  );
+}
+
+// Used by the startup check to fail fast with a proper ENOENT if the executable doesn't exist.
+// This is because on Windows, cross-spawn (used by execa) falls back to running the command through
+// cmd.exe when it cannot resolve the executable path (e.g. custom FFmpeg directory pointing to a
+// location without ffmpeg.exe), which instead fails with a confusing exit code 1:
+// "'...' is not recognized as an internal or external command"
+export async function checkFfExists(cmd: FfCommand) {
+  await access(getFfPath(cmd)); // throws with code ENOENT if it doesn't exist
 }
 
 const getFfprobePath = () => getFfPath('ffprobe');
@@ -171,10 +187,16 @@ export async function runFfmpegWithProgress({ ffmpegArgs, duration, onProgress }
   duration?: number | undefined,
   onProgress: (a: number) => void,
 }) {
-  const process = runFfmpegProcess(ffmpegArgs);
-  assert(process.stderr != null);
-  handleProgress(process, duration, onProgress);
-  return process;
+  return withSoftwareDecodeFallback({
+    args: ffmpegArgs,
+    run: async (args) => {
+      const process = runFfmpegProcess(args);
+      assert(process.stderr != null);
+      handleProgress(process, duration, onProgress);
+      return process;
+    },
+    onFallback: (error) => logger.warn('Hardware decoding failed; retrying with software decoding', error),
+  });
 }
 
 export async function runFfprobe(args: readonly string[], { timeout = isDev ? 10000 : 30000, logCli = true } = {}) {
@@ -190,6 +212,10 @@ export async function runFfprobe(args: readonly string[], { timeout = isDev ? 10
   } finally {
     clearTimeout(timer);
   }
+}
+
+export interface Waveform {
+  buffer: Buffer,
 }
 
 export async function renderWaveformPng({ filePath, start, duration, resample, color, streamIndex, timeout }: {
@@ -217,6 +243,9 @@ export async function renderWaveformPng({ filePath, start, duration, resample, c
       '-ar', String(resample),
     ] : [
       '-c', 'copy',
+      // we seek after the input, so keep leading non-keyframe packets, or else the waveform is shifted
+      // for audio files where not all packets are flagged as keyframes (see isCopyingOnlyAudioStreams in renderer)
+      '-copyinkf',
     ]),
     '-f', 'matroska', // mpegts doesn't support vorbis etc
     '-',
@@ -256,9 +285,9 @@ export async function renderWaveformPng({ filePath, start, duration, resample, c
 }
 
 const getInputSeekArgs = ({ filePath, from, to }: { filePath: string, from?: number | undefined, to?: number | undefined }) => [
-  ...(from != null ? ['-ss', from.toFixed(5)] : []),
+  ...(from != null ? ['-ss', formatFfmpegNumber(from)] : []),
   '-i', filePath,
-  ...(from != null && to != null ? ['-t', (to - from).toFixed(5)] : []),
+  ...(from != null && to != null ? ['-t', formatFfmpegNumber(to - from)] : []),
 ];
 
 export function mapTimesToSegments(times: number[], includeLast: boolean) {
@@ -283,7 +312,7 @@ interface DetectedSegment {
 }
 
 // https://stackoverflow.com/questions/35675529/using-ffmpeg-how-to-do-a-scene-change-detection-with-timecode
-export async function detectSceneChanges({ filePath, streamId, minChange, onProgress, onSegmentDetected, from, to }: {
+export async function detectSceneChanges({ filePath, streamId, minChange, onProgress, onSegmentDetected, from, to, ffmpegHwaccel }: {
   filePath: string,
   streamId: number | undefined
   minChange: number | string,
@@ -291,9 +320,11 @@ export async function detectSceneChanges({ filePath, streamId, minChange, onProg
   onSegmentDetected: (p: DetectedSegment) => void,
   from: number,
   to: number,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
   const args = [
     '-hide_banner',
+    ...getHwaccelArgs(ffmpegHwaccel),
     ...getInputSeekArgs({ filePath, from, to }),
     '-map', streamId != null ? `0:${streamId}` : 'v:0',
     '-filter:v', `select='gt(scene,${minChange})',metadata=print:file=-:direct=1`, // direct=1 to flush stdout immediately
@@ -326,7 +357,7 @@ export async function detectSceneChanges({ filePath, streamId, minChange, onProg
   return { ffmpegArgs: args };
 }
 
-async function detectIntervals({ filePath, customArgs, onProgress, onSegmentDetected, from, to, matchLineTokens, boundingMode }: {
+async function detectIntervals({ filePath, customArgs, onProgress, onSegmentDetected, from, to, matchLineTokens, boundingMode, ffmpegHwaccel }: {
   filePath: string,
   customArgs: string[],
   onProgress: (p: number) => void,
@@ -335,9 +366,11 @@ async function detectIntervals({ filePath, customArgs, onProgress, onSegmentDete
   to: number,
   matchLineTokens: (line: string) => DetectedSegment | undefined,
   boundingMode: boolean,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
   const args = [
     '-hide_banner',
+    ...getHwaccelArgs(ffmpegHwaccel),
     ...getInputSeekArgs({ filePath, from, to }),
     ...customArgs,
     '-f', 'null', '-',
@@ -377,7 +410,7 @@ async function detectIntervals({ filePath, customArgs, onProgress, onSegmentDete
 
 const mapFilterOptions = (options: Record<string, string>) => Object.entries(options).map(([key, value]) => `${key}=${value}`).join(':');
 
-export async function blackDetect({ filePath, streamId, filterOptions, boundingMode, onProgress, onSegmentDetected, from, to }: {
+export async function blackDetect({ streamId, filterOptions, ...rest }: {
   filePath: string,
   streamId: number | undefined,
   filterOptions: Record<string, string>,
@@ -386,14 +419,10 @@ export async function blackDetect({ filePath, streamId, filterOptions, boundingM
   onSegmentDetected: (p: DetectedSegment) => void,
   from: number,
   to: number,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
   return detectIntervals({
-    filePath,
-    onProgress,
-    onSegmentDetected,
-    from,
-    to,
-    boundingMode,
+    ...rest,
     matchLineTokens: (line) => {
       // eslint-disable-next-line unicorn/better-regex
       const match = line.match(/^[blackdetect\s*@\s*0x[0-9a-f]+] black_start:([\d\\.]+) black_end:([\d\\.]+) black_duration:[\d\\.]+/);
@@ -417,7 +446,7 @@ export async function blackDetect({ filePath, streamId, filterOptions, boundingM
   });
 }
 
-export async function silenceDetect({ filePath, streamId, filterOptions, boundingMode, onProgress, onSegmentDetected, from, to }: {
+export async function silenceDetect({ streamId, filterOptions, ...rest }: {
   filePath: string,
   streamId: number | undefined,
   filterOptions: Record<string, string>,
@@ -425,14 +454,10 @@ export async function silenceDetect({ filePath, streamId, filterOptions, boundin
   onProgress: (p: number) => void,
   onSegmentDetected: (p: DetectedSegment) => void,
   from: number, to: number,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
   return detectIntervals({
-    filePath,
-    onProgress,
-    onSegmentDetected,
-    from,
-    to,
-    boundingMode,
+    ...rest,
     matchLineTokens: (line) => {
       // eslint-disable-next-line unicorn/better-regex
       const match = line.match(/^[silencedetect\s*@\s*0x[0-9a-f]+] silence_end: ([\d\\.]+)[|\s]+silence_duration: ([\d\\.]+)/);
@@ -576,15 +601,16 @@ export async function getDuration(filePath: string) {
 const enableLog = false;
 const encode = true;
 
-export function createMediaSourceProcess({ path, videoStreamIndex, audioStreamIndexes, seekTo, size, fps, rotate, forceColorspace }: {
+export function createMediaSourceProcess({ path, videoStreamIndex, audioStreams, seekTo, size, fps, rotate, forceColorspace, ffmpegHwaccel }: {
   path: string,
   videoStreamIndex?: number | undefined,
-  audioStreamIndexes: number[],
+  audioStreams: AudioStreamInfo[],
   seekTo: number,
   size?: number | undefined,
   fps?: number | undefined,
   rotate: number | undefined,
   forceColorspace?: boolean | undefined,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
   function getFilters() {
     const graph: string[] = [];
@@ -648,18 +674,24 @@ export function createMediaSourceProcess({ path, videoStreamIndex, audioStreamIn
       graph.push(`[0:${videoStreamIndex}]${videoFiltersStr}[video]`);
     }
 
-    if (audioStreamIndexes.length > 0) {
-      if (audioStreamIndexes.length > 1) {
-        const resampledStr = audioStreamIndexes.map((i) => `[resampled${i}]`).join('');
-        const weightsStr = audioStreamIndexes.map(() => '1').join(' ');
+    if (audioStreams.length > 0) {
+      // some streams have a channel layout that ffmpeg cannot resample or downmix, so relabel it first
+      const getAudioFilters = (stream: AudioStreamInfo, rest: string[]) => {
+        const filters = [getFixChannelLayoutFilter(stream), ...rest].filter((filter) => filter != null);
+        return filters.length > 0 ? filters.join(',') : 'anull';
+      };
+
+      if (audioStreams.length > 1) {
+        const resampledStr = audioStreams.map(({ index }) => `[resampled${index}]`).join('');
+        const weightsStr = audioStreams.map(() => '1').join(' ');
         graph.push(
           // First resample because else we get the lowest sample rate
-          ...audioStreamIndexes.map((i) => `[0:${i}]aresample=44100[resampled${i}]`),
+          ...audioStreams.map((stream) => `[0:${stream.index}]${getAudioFilters(stream, ['aresample=44100'])}[resampled${stream.index}]`),
           // now mix all audio channels together
-          `${resampledStr}amix=inputs=${audioStreamIndexes.length}:duration=longest:weights=${weightsStr}:normalize=0:dropout_transition=2[audio]`,
+          `${resampledStr}amix=inputs=${audioStreams.length}:duration=longest:weights=${weightsStr}:normalize=0:dropout_transition=2[audio]`,
         );
       } else {
-        graph.push(`[0:${audioStreamIndexes[0]}]anull[audio]`);
+        graph.push(`[0:${audioStreams[0]!.index}]${getAudioFilters(audioStreams[0]!, [])}[audio]`);
       }
     }
 
@@ -677,6 +709,7 @@ export function createMediaSourceProcess({ path, videoStreamIndex, audioStreamIn
   const args = [
     '-hide_banner',
     ...(enableLog ? [] : ['-loglevel', 'error']),
+    ...getHwaccelArgs(ffmpegHwaccel),
 
     // https://stackoverflow.com/questions/16658873/how-to-minimize-the-delay-in-a-live-streaming-with-ffmpeg
     // https://unix.stackexchange.com/questions/25372/turn-off-buffering-in-pipe
@@ -710,7 +743,7 @@ export function createMediaSourceProcess({ path, videoStreamIndex, audioStreamIn
         '-g', '1', // reduces latency and buffering
       ] : ['-vn']),
 
-      ...(audioStreamIndexes.length > 0 ? [
+      ...(audioStreams.length > 0 ? [
         '-map', '[audio]',
         '-ac', '2', '-c:a', 'aac', '-b:a', '128k',
       ] : ['-an']),
@@ -729,6 +762,8 @@ export function createMediaSourceProcess({ path, videoStreamIndex, audioStreamIn
 }
 
 export async function downloadMediaUrl(url: string, outPath: string) {
+  throwIfDisabledNetworking();
+
   // User agent taken from https://techblog.willshouse.com/2012/01/03/most-common-user-agents/
   const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
   const args = [
@@ -742,5 +777,5 @@ export async function downloadMediaUrl(url: string, outPath: string) {
   await runFfmpegProcess(args);
 }
 
-// Don't pass complex objects over the bridge (the process), so just convert it to a promise
+// Don't pass complex objects (execa decorated promise) over the bridge (the process). Instead convert it to a normal promise
 export const runFfmpeg = async (...args: Parameters<typeof runFfmpegProcess>) => runFfmpegProcess(...args);

@@ -1,15 +1,18 @@
 import express from 'express';
 import morgan from 'morgan';
 import http from 'node:http';
-import asyncHandler from 'express-async-handler';
 import assert from 'node:assert';
 
 import { homepageUrl } from '../common/constants.js';
 import logger from './logger.js';
+import { isRequestAllowed } from './httpServerUtil.js';
+import type { AppEvent } from './index.js';
 
 
-export default ({ port, onKeyboardAction }: {
-  port: number, onKeyboardAction: (action: string, args: unknown[]) => Promise<void>,
+export default ({ port, onKeyboardAction, onAwaitAppEvent }: {
+  port: number,
+  onKeyboardAction: (action: string, args: unknown[]) => Promise<void>,
+  onAwaitAppEvent: (eventName: string, signal: AbortSignal) => Promise<AppEvent>,
 }) => {
   const app = express();
 
@@ -20,20 +23,49 @@ export default ({ port, onKeyboardAction }: {
     stream: { write: (message) => logger.info(message.trim()) },
   }));
 
+  app.use((req, res, next) => {
+    const { host, origin } = req.headers;
+    if (!isRequestAllowed({ host, origin, port })) {
+      logger.warn('Rejecting HTTP API request', { host, origin });
+      res.status(403).send('Forbidden: the HTTP API can only be called by programs running on this computer, not from a web browser.');
+      return;
+    }
+    next();
+  });
+
   const apiRouter = express.Router();
 
   app.get('/', (_req, res) => res.send(`See ${homepageUrl}`));
 
   app.use('/api', apiRouter);
 
-  apiRouter.post('/action/:action', express.json(), asyncHandler(async (req, res) => {
+  apiRouter.post('/action/:action', express.json({ limit: '16kb' }), async (req, res) => {
     // eslint-disable-next-line prefer-destructuring
     const action = req.params['action'];
     const parameters = req.body as unknown;
-    assert(typeof action === 'string');
+    assert(action != null);
     await onKeyboardAction(action, [parameters]);
     res.end();
-  }));
+  });
+
+  apiRouter.post('/await-event/:eventName', express.json({ limit: '16kb' }), async (req, res) => {
+    const { eventName } = req.params;
+    if (eventName !== 'export-start' && eventName !== 'export-complete') {
+      res.status(400).json({ error: 'Unknown application event' });
+      return;
+    }
+    const abortController = new AbortController();
+    abortController.signal.addEventListener('abort', () => logger.info('await-event aborted', eventName));
+    const onClose = () => abortController.abort();
+    res.once('close', onClose);
+    try {
+      res.json(await onAwaitAppEvent(eventName, abortController.signal));
+    } catch (err) {
+      if (!abortController.signal.aborted) throw err;
+    } finally {
+      res.off('close', onClose);
+    }
+  });
 
   const server = http.createServer(app);
 

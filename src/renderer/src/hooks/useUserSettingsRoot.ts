@@ -8,8 +8,9 @@ import { errorToast } from '../swal';
 import isDev from '../isDev';
 import { mySpring, emitter as animationsEmitter } from '../animations';
 
-const { configStore } = window.require('@electron/remote').require('./index.js');
-const { systemPreferences } = window.require('@electron/remote');
+const remote = window.require('@electron/remote');
+const { systemPreferences } = remote;
+const { configStore } = remote.require('./index.js');
 
 const animationSettings = systemPreferences.getAnimationSettings();
 
@@ -210,6 +211,9 @@ export default function useUserSettingsRoot() {
   useEffect(() => safeSetConfig({ reducedMotion }), [reducedMotion]);
 
 
+  const [ffmpegHwaccel, setFfmpegHwaccel] = useState(safeGetConfigInitial('ffmpegHwaccel'));
+  useEffect(() => safeSetConfig({ ffmpegHwaccel }), [ffmpegHwaccel]);
+
   const resetKeyBindings = useCallback(() => {
     configStore.reset('keyBindings');
     setKeyBindings(safeGetConfig('keyBindings'));
@@ -316,6 +320,7 @@ export default function useUserSettingsRoot() {
     waveformMode,
     thumbnailsEnabled,
     keyframesEnabled,
+    ffmpegHwaccel,
     reducedMotion,
   };
 
@@ -402,6 +407,7 @@ export default function useUserSettingsRoot() {
     setKeyframesEnabled,
     prefersReducedMotion,
     setReducedMotion,
+    setFfmpegHwaccel,
     springAnimation,
   };
 }

@@ -25,19 +25,16 @@ import { defaultCutFileTemplate, defaultCutMergedFileTemplate } from '../util/ou
 import type { FFprobeStream } from '../../../common/ffprobe';
 import type { AvoidNegativeTs, PreserveMetadata } from '../../../common/types';
 import TextInput from './TextInput';
+import type { Frame } from '../ffmpeg';
+import type useKeyframes from '../hooks/useKeyframes';
 import type { UseSegments } from '../hooks/useSegments';
 import ExportSheet from './ExportSheet';
 import ToggleExportConfirm from './ToggleExportConfirm';
 import type { LossyMode } from '../../../main';
 import AnimatedTr from './AnimatedTr';
 import OutDirSelector from './OutDirSelector';
+import mainApi from '../mainApi';
 
-
-const noticeStyle: CSSProperties = { marginBottom: '.5em' };
-const infoStyle: CSSProperties = { ...noticeStyle, color: primaryTextColor };
-const warningStyle: CSSProperties = { ...noticeStyle, color: warningColor };
-
-const rightIconStyle: CSSProperties = { fontSize: '1.2em', verticalAlign: 'middle' };
 
 const adjustCutFromValues = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const adjustCutToValues = [-10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -60,19 +57,59 @@ function renderNoticeIcon(notice: { warning?: boolean | undefined } | undefined,
   return notice.warning ? (
     <FaExclamationTriangle style={{ flexShrink: '0', fontSize: '.8em', verticalAlign: 'baseline', color: warningColor, ...style }} />
   ) : (
-    <FaInfoCircle style={{ flexShrink: '0', fontSize: '.8em', verticalAlign: 'baseline', color: 'var(--blue-10)', ...style }} />
+    <FaInfoCircle style={{ flexShrink: '0', fontSize: '.8em', verticalAlign: 'baseline', color: 'var(--cyan-10)', ...style }} />
   );
 }
 
-function renderNotice(notice: { warning?: boolean | undefined, text: ReactNode } | undefined, { key, style }: { key?: string, style?: CSSProperties }) {
-  if (notice == null) return null;
-  const { warning, text } = notice;
+interface Notice {
+  warning?: true,
+  text: ReactNode,
+}
+
+interface GenericNotice {
+  warning?: true,
+  text: string,
+  url?: string,
+}
+
+function Notice({ notice }: { notice: Notice | GenericNotice }) {
+  const noticeStyle: CSSProperties = {};
+  const infoStyle: CSSProperties = { ...noticeStyle, color: primaryTextColor };
+  const warningStyle: CSSProperties = { ...noticeStyle, color: warningColor };
+
+  const { text, warning } = notice;
   return (
-    <div key={key} style={{ ...(warning ? warningStyle : infoStyle), gap: '0 .5em', ...style }}>
-      {renderNoticeIcon({ warning })} {text}
+    <div style={{ ...(warning ? warningStyle : infoStyle), display: 'flex', alignItems: 'center', gap: '0 .5em' }}>
+      {renderNoticeIcon({ warning }, { fontSize: '1em', flexShrink: 0 })}
+      {' '}
+      <span style={{ fontSize: '.9em' }}>{text}</span>
     </div>
   );
 }
+
+function renderNotice(notice: Notice | undefined) {
+  if (notice == null) return null;
+  const { text } = notice;
+  return (
+    <Notice notice={notice} key={typeof text === 'string' ? text : undefined} />
+  );
+}
+
+function renderGenericNotice(notice: GenericNotice) {
+  const { url } = notice;
+  return (
+    <tr key={notice.text} className={styles['notice-row']}>
+      <td colSpan={2}>
+        <Notice notice={notice} />
+      </td>
+      <td>
+        {url != null && <IoIosHelpCircle style={{ cursor: 'pointer', fontSize: '1.5em', flexShrink: 0, color: primaryTextColor }} title={i18n.t('Learn more')} role="button" tabIndex={0} onClick={() => mainApi.openExternal(url)} />}
+      </td>
+    </tr>
+  );
+}
+
+const rightIconStyle: CSSProperties = { fontSize: '1.2em', verticalAlign: 'middle' };
 
 function ExportConfirm({
   areWeCutting,
@@ -103,6 +140,7 @@ function ExportConfirm({
   lossyMode,
   overlayCleanup,
   setOverlayCleanup,
+  neighbouringKeyFrames, findNearestKeyFrameTime,
   mainVideoDimensions,
   onSelectOverlayCleanupArea,
 } : {
@@ -113,7 +151,7 @@ function ExportConfirm({
   onClosePress: () => void,
   onExportConfirm: () => void,
   outFormat: string | undefined,
-  renderOutFmt: (style: CSSProperties) => JSX.Element,
+  renderOutFmt: (style: CSSProperties) => ReactNode,
   outputDir: string | undefined,
   numStreamsTotal: number,
   numStreamsToCopy: number,
@@ -134,12 +172,14 @@ function ExportConfirm({
   lossyMode: LossyMode | undefined,
   overlayCleanup: OverlayCleanupSettings,
   setOverlayCleanup: Dispatch<SetStateAction<OverlayCleanupSettings>>,
+  neighbouringKeyFrames: Frame[],
+  findNearestKeyFrameTime: ReturnType<typeof useKeyframes>['findNearestKeyFrameTime'],
   mainVideoDimensions: { width: number, height: number } | undefined,
   onSelectOverlayCleanupArea: () => void,
 }) {
   const { t } = useTranslation();
 
-  const { keyframeCut, toggleKeyframeCut, preserveMovData, setPreserveMovData, preserveMetadata, setPreserveMetadata, preserveChapters, setPreserveChapters, movFastStart, setMovFastStart, avoidNegativeTs, setAvoidNegativeTs, autoDeleteMergedSegments, exportConfirmEnabled, toggleExportConfirmEnabled, segmentsToChapters, setSegmentsToChapters, preserveMetadataOnMerge, setPreserveMetadataOnMerge, enableSmartCut, setEnableSmartCut, effectiveExportMode, enableOverwriteOutput, setEnableOverwriteOutput, ffmpegExperimental, setFfmpegExperimental, cutFromAdjustmentFrames, setCutFromAdjustmentFrames, cutToAdjustmentFrames, setCutToAdjustmentFrames, setCutFileTemplate, setCutMergedFileTemplate, simpleMode } = useUserSettings();
+  const { keyframeCut, toggleKeyframeCut, preserveMovData, setPreserveMovData, preserveMetadata, setPreserveMetadata, preserveChapters, setPreserveChapters, movFastStart, setMovFastStart, avoidNegativeTs, setAvoidNegativeTs, autoDeleteMergedSegments, exportConfirmEnabled, toggleExportConfirmEnabled, segmentsToChapters, setSegmentsToChapters, preserveMetadataOnMerge, setPreserveMetadataOnMerge, enableSmartCut, setEnableSmartCut, effectiveExportMode, enableOverwriteOutput, setEnableOverwriteOutput, ffmpegExperimental, setFfmpegExperimental, cutFromAdjustmentFrames, setCutFromAdjustmentFrames, cutToAdjustmentFrames, setCutToAdjustmentFrames, setCutFileTemplate, setCutMergedFileTemplate, simpleMode, keyframesEnabled } = useUserSettings();
 
   const [showAdvanced, setShowAdvanced] = useState(!simpleMode);
 
@@ -154,6 +194,17 @@ function ExportConfirm({
 
   // some thumbnail streams (png,jpg etc) cannot always be cut correctly, so we warn if they try to.
   const areWeCuttingProblematicStreams = areWeCutting && mainCopiedThumbnailStreams.length > 0;
+
+  const haveSegmentWithProblematicKeyframe = useMemo(() => {
+    if (neighbouringKeyFrames.length === 0) return false; // we don't know
+    return segmentsToExport.some(({ start, end }) => {
+      const nearestPreviousKeyframeTime = findNearestKeyFrameTime({ time: start, direction: -1 }) ?? 0;
+      const segmentDuration = end - start;
+      const estimatedExportedSegmentDuration = end - nearestPreviousKeyframeTime;
+      // if estimated actual output length of segment is more than 1.5 times the intended segment duration, then we consider it problematic and warn the user about it.
+      return estimatedExportedSegmentDuration > segmentDuration * 1.5;
+    });
+  }, [neighbouringKeyFrames.length, segmentsToExport, findNearestKeyFrameTime]);
 
   const notices = useMemo(() => {
     const specific: Record<'exportMode' | 'problematicStreams' | 'movFastStart' | 'preserveMovData' | 'smartCut' | 'cutMode' | 'avoidNegativeTs' | 'overwriteOutput', { warning?: true, text: ReactNode } | undefined> = {
@@ -180,6 +231,10 @@ function ExportConfirm({
 
     const generic: { warning?: true, text: string }[] = [];
 
+    if (simpleMode) {
+      generic.push({ text: t('You are in simple mode, meaning some functionality has been simplified or hidden.') });
+    }
+
     if ((effectiveExportMode === 'separate' || effectiveExportMode === 'merge' || effectiveExportMode === 'merge+separate') && !areWeCutting) {
       generic.push({ text: t('Exporting whole file without cutting, because there are no segments to export.') });
     }
@@ -197,7 +252,7 @@ function ExportConfirm({
       specific,
       totalNum: generic.filter((n) => n.warning).length + Object.values(specific).filter((n) => n != null && n.warning).length,
     };
-  }, [areWeCutting, areWeCuttingProblematicStreams, avoidNegativeTs, effectiveExportMode, enableOverwriteOutput, isEncoding, isIpod, isMov, keyframeCut, mainCopiedThumbnailStreams, movFastStart, needSmartCut, outFormat, outputPlaybackRate, preserveMovData, t, willMerge]);
+  }, [effectiveExportMode, areWeCuttingProblematicStreams, mainCopiedThumbnailStreams, isMov, isIpod, movFastStart, t, preserveMovData, areWeCutting, needSmartCut, isEncoding, keyframeCut, enableOverwriteOutput, simpleMode, keyframesEnabled, willMerge, avoidNegativeTs, outFormat, outputPlaybackRate, haveSegmentWithProblematicKeyframe]);
 
   const exportModeDescription = useMemo(() => ({
     segments_to_chapters: t('Don\'t cut the file, but instead export an unmodified original which has chapters generated from segments'),
@@ -337,14 +392,7 @@ function ExportConfirm({
     >
       <table className={styles['options']}>
         <tbody>
-          <tr>
-            <td colSpan={2}>
-              {notices.generic.map(({ warning, text }) => (
-                renderNotice({ warning, text }, { key: text })
-              ))}
-            </td>
-            <td />
-          </tr>
+          {notices.generic.map((notice) => renderGenericNotice(notice))}
 
           {segmentsOrInverse.selected.length !== segmentsOrInverse.all.length && (
             <tr>
@@ -358,7 +406,7 @@ function ExportConfirm({
           <tr>
             <td>
               {segmentsOrInverse.selected.length > 1 ? t('Export mode for {{segments}} segments', { segments: segmentsOrInverse.selected.length }) : t('Export mode')}
-              {renderNotice(notices.specific['exportMode'], { style: { fontSize: '85%' } })}
+              {renderNotice(notices.specific['exportMode'])}
             </td>
             <td>
               <ExportModeButton selectedSegments={segmentsOrInverse.selected} style={{ height: '1.8em' }} />
@@ -383,7 +431,7 @@ function ExportConfirm({
           <tr>
             <td>
               <Trans>Input has {{ numStreamsTotal }} tracks</Trans>
-              {renderNotice(notices.specific['problematicStreams'], { style: { fontSize: '85%' } })}
+              {renderNotice(notices.specific['problematicStreams'])}
             </td>
             <td>
               <HighlightedText style={{ cursor: 'pointer' }} onClick={onShowStreamsSelectorClick}><Trans>Keeping {{ numStreamsToCopy }} tracks</Trans></HighlightedText>
@@ -485,7 +533,7 @@ function ExportConfirm({
           <tr>
             <td>
               {t('Overwrite existing files')}
-              {renderNotice(notices.specific['overwriteOutput'], { style: { fontSize: '85%' } })}
+              {renderNotice(notices.specific['overwriteOutput'])}
             </td>
             <td>
               <Switch checked={enableOverwriteOutput} onCheckedChange={setEnableOverwriteOutput} />
@@ -553,7 +601,7 @@ function ExportConfirm({
                     </td>
                     <td>
                       <Switch checked={movFastStart} onCheckedChange={toggleMovFastStart} />
-                      {renderNotice(notices.specific['movFastStart'], { style: { fontSize: '85%' } })}
+                      {renderNotice(notices.specific['movFastStart'])}
                     </td>
                     <td>
                       {renderNoticeIcon(notices.specific['movFastStart'], rightIconStyle) ?? <HelpIcon onClick={onMovFastStartHelpPress} />}
@@ -563,7 +611,7 @@ function ExportConfirm({
                   <AnimatedTr>
                     <td>
                       {t('Preserve all MP4/MOV metadata?')}
-                      {renderNotice(notices.specific['preserveMovData'], { style: { fontSize: '85%' } })}
+                      {renderNotice(notices.specific['preserveMovData'])}
                     </td>
                     <td>
                       <Switch checked={preserveMovData} onCheckedChange={togglePreserveMovData} />
@@ -636,7 +684,7 @@ function ExportConfirm({
                   <AnimatedTr>
                     <td>
                       {t('Smart cut (experimental):')}
-                      {renderNotice(notices.specific['smartCut'], { style: { fontSize: '85%' } })}
+                      {renderNotice(notices.specific['smartCut'])}
                     </td>
                     <td>
                       <Switch checked={enableSmartCut} onCheckedChange={() => setEnableSmartCut((v) => !v)} />
@@ -650,7 +698,7 @@ function ExportConfirm({
                     <AnimatedTr>
                       <td>
                         {t('Keyframe cut mode')}
-                        {renderNotice(notices.specific['cutMode'], { style: { fontSize: '85%' } })}
+                        {renderNotice(notices.specific['cutMode'])}
                       </td>
                       <td>
                         <Switch checked={keyframeCut} onCheckedChange={() => toggleKeyframeCut()} />
@@ -701,7 +749,7 @@ function ExportConfirm({
                 <AnimatedTr>
                   <td>
                     &quot;ffmpeg&quot; <code className="highlighted">avoid_negative_ts</code>
-                    {renderNotice(notices.specific['avoidNegativeTs'], { style: { fontSize: '85%' } })}
+                    {renderNotice(notices.specific['avoidNegativeTs'])}
                   </td>
                   <td>
                     <Select value={avoidNegativeTs} onChange={(e) => setAvoidNegativeTs(e.target.value as AvoidNegativeTs)} style={{ height: 20, marginLeft: 5 }}>

@@ -8,16 +8,17 @@ import isDev from './isDev';
 import type { ChromiumHTMLVideoElement } from './types';
 import type { FFprobeStream } from '../../common/ffprobe';
 import { getFrameDuration } from './util';
+import type { AudioStreamInfo, FfmpegHwAccel } from '../../common/types';
 
 const { compatPlayer: { createMediaSourceStream } } = window.require('@electron/remote').require('./index.js');
 
 
-async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, audioStreamIndexes, seekTo, signal, size, fps, rotate, onCanPlay, onResetNeeded, onWaiting }: {
+async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, audioStreams, seekTo, signal, size, fps, rotate, onCanPlay, onResetNeeded, onWaiting, ffmpegHwaccel }: {
   path: string,
   slaveVideo: ChromiumHTMLVideoElement,
   masterVideo: ChromiumHTMLVideoElement,
   videoStreamIndex?: number | undefined,
-  audioStreamIndexes: number[],
+  audioStreams: AudioStreamInfo[],
   seekTo: number,
   signal: AbortSignal,
   size?: number | undefined,
@@ -26,7 +27,9 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   onCanPlay: () => void,
   onResetNeeded: () => void,
   onWaiting: () => void,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
+  if (signal.aborted) return;
   let canPlay = false;
   let bufferEndTime: number | undefined;
   let bufferStartTime = seekTo;
@@ -45,7 +48,8 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
     mediaSourceProcess?.abort();
     if (objectUrl != null) URL.revokeObjectURL(objectUrl);
     slaveVideo.removeAttribute('src');
-  });
+    slaveVideo.load();
+  }, { once: true });
 
   // See chrome://media-internals
 
@@ -71,7 +75,7 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
 
   const codecs: string[] = [];
   if (videoStreamIndex != null) codecs.push('avc1.42C01F');
-  if (audioStreamIndexes.length > 0) codecs.push('mp4a.40.2');
+  if (audioStreams.length > 0) codecs.push('mp4a.40.2');
   const codecTag = codecs.join(', ');
 
   const mimeCodec = `video/mp4; codecs="${codecTag}"`;
@@ -88,13 +92,14 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
     throw new Error(`Unsupported MIME type or codec: ${mimeCodec}`);
   }
 
-  mediaSourceProcess = createMediaSourceStream({ path, videoStreamIndex, audioStreamIndexes, seekTo, size, fps, rotate });
+  mediaSourceProcess = createMediaSourceStream({ path, videoStreamIndex, audioStreams, seekTo, size, fps, rotate, ffmpegHwaccel });
   console.log('Waiting for media source process to emit first data...');
   const readChunk = await mediaSourceProcess.promise;
   if (readChunk == null) {
     if (signal.aborted) return;
     throw new Error('Media source process did not initialize');
   }
+  if (signal.aborted) { mediaSourceProcess.abort(); return; }
   console.log('Media source process emitted first data');
 
   const mediaSource = new MediaSource();
@@ -104,13 +109,25 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   // eslint-disable-next-line no-param-reassign
   slaveVideo.src = objectUrl;
 
-  await new Promise((resolve) => mediaSource.addEventListener('sourceopen', resolve, { once: true }));
+  await new Promise<void>((resolve) => {
+    const finish = () => {
+      mediaSource.removeEventListener('sourceopen', finish);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    mediaSource.addEventListener('sourceopen', finish, { once: true });
+    signal.addEventListener('abort', finish, { once: true });
+    if (signal.aborted) finish();
+  });
+  if (signal.aborted) return;
   // console.log(mediaSource.readyState); // open
 
   const sourceBuffer = mediaSource.addSourceBuffer(mimeCodec);
   sourceBuffer.timestampOffset = seekTo - getFrameDuration(fps); // subtract 1 frame in order to attempt to avoid this issue: https://github.com/mifi/lossless-cut/issues/2591#issuecomment-3478018458
 
-  signal.addEventListener('abort', () => sourceBuffer.abort());
+  signal.addEventListener('abort', () => {
+    if (mediaSource.readyState === 'open') sourceBuffer.abort();
+  }, { once: true });
 
   const getBufferEndTime = () => {
     if (mediaSource.readyState !== 'open') {
@@ -305,14 +322,16 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   processChunk();
 }
 
-function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed }: {
+function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed, onPreviewReady, ffmpegHwaccel }: {
   rotate: number | undefined,
   filePath: string,
   videoStream: FFprobeStream | undefined,
   audioStreams: FFprobeStream[],
-  masterVideoRef: RefObject<HTMLVideoElement>,
+  masterVideoRef: RefObject<HTMLVideoElement | null>,
   mediaSourceQuality: number,
+  ffmpegHwaccel: FfmpegHwAccel,
   onPreviewFailed?: (() => void) | undefined,
+  onPreviewReady?: (() => void) | undefined,
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -323,7 +342,12 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
     console.error('video error', error);
   }, []);
 
-  const audioStreamIndexes = useMemo(() => audioStreams.map((s) => s.index), [audioStreams]);
+  const audioStreamsForPreview = useMemo(() => audioStreams.map(({ index, channels, channel_layout: channelLayout }) => ({ index, channels, channelLayout })), [audioStreams]);
+
+  const callbacks = useRef({ onPreviewFailed, onPreviewReady });
+  useEffect(() => {
+    callbacks.current = { onPreviewFailed, onPreviewReady };
+  }, [onPreviewFailed, onPreviewReady]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -336,7 +360,7 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
     invariant(canvas != null);
 
     let abortController: AbortController | undefined;
-    let startDebounced: () => void;
+    let startDebounced: ReturnType<typeof debounce>;
     let startupTimeout: NodeJS.Timeout | undefined;
     let failed = false;
 
@@ -344,13 +368,17 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
       if (failed) return;
       failed = true;
       abortController?.abort();
-      onPreviewFailed?.();
+      callbacks.current.onPreviewFailed?.();
     };
 
     const start = async () => {
-      abortController = new AbortController();
+      abortController?.abort();
+      const controller = new AbortController();
+      abortController = controller;
+      const isCurrent = () => !controller.signal.aborted && abortController === controller;
       if (startupTimeout != null) clearTimeout(startupTimeout);
       startupTimeout = setTimeout(() => {
+        if (!isCurrent()) return;
         console.warn('FFmpeg-assisted playback did not become ready in time');
         failPreview();
       }, 15000);
@@ -376,30 +404,36 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
         else if (mediaSourceQuality === 1) fps = 15;
 
         await startPlayback({
-          signal: abortController.signal,
+          signal: controller.signal,
           path: filePath,
           slaveVideo: video,
           masterVideo,
           videoStreamIndex: videoStream?.index,
-          audioStreamIndexes,
+          audioStreams: audioStreamsForPreview,
           seekTo,
           size,
           fps,
           rotate,
+          ffmpegHwaccel,
           onCanPlay: () => {
+            if (!isCurrent()) return;
             if (startupTimeout != null) clearTimeout(startupTimeout);
             setLoading(false);
             setShowCanvas(false);
+            callbacks.current.onPreviewReady?.();
           },
           onResetNeeded: () => {
-            abortController?.abort();
+            if (!isCurrent()) return;
+            controller.abort();
             startDebounced();
           },
           onWaiting: () => {
+            if (!isCurrent()) return;
             setLoading(true);
           },
         });
       } catch (err) {
+        if (!isCurrent()) return;
         if (startupTimeout != null) clearTimeout(startupTimeout);
         console.error('Preview failed', err);
         failPreview();
@@ -411,11 +445,12 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
     startDebounced();
 
     return () => {
+      startDebounced.cancel();
       if (startupTimeout != null) clearTimeout(startupTimeout);
       abortController?.abort();
     };
     // Important that we also have eventId in the deps, so that we can restart the preview when the eventId changes
-  }, [audioStreamIndexes, filePath, masterVideoRef, mediaSourceQuality, onPreviewFailed, rotate, videoStream]);
+  }, [audioStreamsForPreview, ffmpegHwaccel, filePath, masterVideoRef, mediaSourceQuality, rotate, videoStream]);
 
   const onFocus = useCallback<FocusEventHandler<HTMLVideoElement>>((e) => {
     // prevent video element from stealing focus in fullscreen mode https://github.com/mifi/lossless-cut/issues/543#issuecomment-1868167775

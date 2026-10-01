@@ -15,3 +15,5 @@ export const exportedFileNameTemplateHelpUrl = 'https://mifi.no/losslesscut/file
 export const selectSegmentByExpressionHelpUrl = 'https://mifi.no/losslesscut/select-segments-by-expression';
 export const editSegmentByExpressionHelpUrl = 'https://mifi.no/losslesscut/edit-segments-by-expression';
 export const supportEmail = 'losslesscut@mifi.no';
+
+export const changeEnabledStreamsExpressionHelpUrl = 'https://mifi.no/losslesscut/select-tracks-by-expression';

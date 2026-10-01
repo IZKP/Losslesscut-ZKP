@@ -1,24 +1,24 @@
 import { useCallback } from 'react';
-import flatMap from 'lodash/flatMap';
 import sum from 'lodash/sum';
 import pMap from 'p-map';
 import invariant from 'tiny-invariant';
 import i18n from 'i18next';
 
-import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, deleteDispositionValue, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix } from '../util';
+import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix, assertFileExists } from '../util';
 import { isCuttingStart, isCuttingEnd, runFfmpegWithProgress, getFfCommandLine, getDuration, createChaptersFromSegments, readFileFfprobeMeta, getExperimentalArgs, getVideoTimescaleArgs, logStdoutStderr, runFfmpegConcat, RefuseOverwriteError, runFfmpeg } from '../ffmpeg';
-import { getMapStreamsArgs, getStreamIdsToCopy } from '../util/streams';
+import { getEffectiveAvoidNegativeTs, getMapStreamsArgs, getStreamIdsToCopy, isCopyingOnlyAudioStreams } from '../util/streams';
 import { needsSmartCut, getCodecParams } from '../smartcut';
 import { getGuaranteedSegments, isDurationValid } from '../segments';
 import type { FFprobeStream } from '../../../common/ffprobe';
-import type { AvoidNegativeTs, Html5ifyMode, PreserveMetadata } from '../../../common/types';
-import type { AllFilesMeta, Chapter, CopyfileStreams, CustomTagsByFile, LiteFFprobeStream, OverlayCleanupSettings, ParamsByStreamId, SegmentToExport } from '../types';
+import type { AvoidNegativeTs, FfmpegHwAccel, Html5ifyMode, PreserveMetadata } from '../../../common/types';
+import { deleteDispositionValue, type AllFilesMeta, type Chapter, type CopyfileStreams, type LiteFFprobeStream, type OverlayCleanupSettings, type ParamsByFile, type SegmentToExport } from '../types';
 import type { LossyMode } from '../../../main';
 import { UserFacingError } from '../../errors';
 import mainApi from '../mainApi';
+import { formatFfmpegNumber, getFixChannelLayoutFilter, getHwaccelArgs, hasCustomChannelLayout } from '../../../common/util';
 
-const { join, resolve, dirname } = window.require('path');
-const { writeFile, mkdir, access, constants: { W_OK } } = window.require('fs/promises');
+const { join, resolve, dirname } = window.require('node:path');
+const { writeFile, mkdir, access, constants: { W_OK } } = window.require('node:fs/promises');
 
 
 export class OutputNotWritableError extends Error {
@@ -59,7 +59,19 @@ async function writeChaptersFfmetadata(outDir: string, chapters: Chapter[] | und
   return path;
 }
 
-function getMovFlags({ preserveMovData, movFastStart }: { preserveMovData: boolean, movFastStart: boolean }) {
+// Muxers implemented by ffmpeg's movenc.c, i.e. the ones that accept `-movflags`.
+// Note: deliberately not util/streams.ts `isMov`, which is a narrower, UI oriented list.
+const movencFormats = new Set(['3g2', '3gp', 'f4v', 'ipod', 'ismv', 'mov', 'mp4', 'psp']);
+
+// Muxers implemented by ffmpeg's matroskaenc.c, i.e. the ones that accept `-default_mode`.
+const matroskaencFormats = new Set(['matroska', 'webm']);
+
+// ffmpeg tolerates private options belonging to a different muxer, but they add noise to the command line
+// that we log, show in "Last commands" and include in error reports - which makes troubleshooting harder.
+// If the output format is unknown, ffmpeg infers the muxer from the file extension, so keep the flags to be safe.
+function getMovFlags({ outFormat, preserveMovData, movFastStart }: { outFormat: string | undefined, preserveMovData: boolean, movFastStart: boolean }) {
+  if (outFormat != null && !movencFormats.has(outFormat)) return [];
+
   const flags: string[] = [];
 
   // https://video.stackexchange.com/a/26084/29486
@@ -70,10 +82,13 @@ function getMovFlags({ preserveMovData, movFastStart }: { preserveMovData: boole
   if (movFastStart) flags.push('+faststart');
 
   if (flags.length === 0) return [];
-  return flatMap(flags, (flag) => ['-movflags', flag]);
+  return flags.flatMap((flag) => ['-movflags', flag]);
 }
 
-function getMatroskaFlags() {
+// same as getMovFlags, but for the matroska muxer's private options
+function getMatroskaFlags(outFormat: string | undefined) {
+  if (outFormat != null && !matroskaencFormats.has(outFormat)) return [];
+
   return [
     '-default_mode', 'infer_no_subs',
     // because it makes sense to not force subtitles disposition to "default" if they were not default in the input file
@@ -130,7 +145,7 @@ export async function maybeMkDeepOutDir({ fileOutPath }: { outputDir: string, fi
 }
 
 
-function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate, appendFfmpegCommandLog }: {
+function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate, appendFfmpegCommandLog, ffmpegHwaccel }: {
   filePath: string | undefined,
   treatInputFileModifiedTimeAsStart: boolean,
   treatOutputFileModifiedTimeAsStart: boolean | null | undefined,
@@ -143,6 +158,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   appendLastCommandsLog: (a: string) => void,
   encCustomBitrate: number | undefined,
   appendFfmpegCommandLog: (args: string[]) => void,
+  ffmpegHwaccel: FfmpegHwAccel,
 }) {
   const shouldSkipExistingFile = useCallback(async (path: string) => {
     const fileExists = await mainApi.pathExists(path);
@@ -181,6 +197,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   }) => {
     if (await shouldSkipExistingFile(outPath)) return { haveExcludedStreams: false };
 
+    await Promise.all([...new Set(paths)].map(assertFileExists));
     console.log('Merging files', { paths }, 'to', outPath);
 
     const durations = await pMap(paths, async (path) => (await getDuration(path)) ?? 0, { concurrency: 1 });
@@ -251,8 +268,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
         ...(chaptersInputIndex != null ? ['-map_chapters', String(chaptersInputIndex)] : []),
 
-        ...getMovFlags({ preserveMovData, movFastStart }),
-        ...getMatroskaFlags(),
+        ...getMovFlags({ outFormat, preserveMovData, movFastStart }),
+        ...getMatroskaFlags(outFormat),
 
         // See https://github.com/mifi/lossless-cut/issues/170
         '-ignore_unknown',
@@ -289,7 +306,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
   const losslessCutSingle = useCallback(async ({
     keyframeCut: ssBeforeInput, avoidNegativeTs, copyFileStreams, cutFrom, cutTo, chaptersPath, onProgress, outPath,
-    fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, customTagsByFile, paramsByStreamId, videoTimebase, detectedFps, overlayCleanup, videoDimensions,
+    fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, paramsByFile, videoTimebase, detectedFps, overlayCleanup, videoDimensions,
   }: {
     keyframeCut: boolean,
     avoidNegativeTs: AvoidNegativeTs | undefined,
@@ -309,8 +326,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     preserveMovData: boolean,
     preserveChapters: boolean,
     movFastStart: boolean,
-    customTagsByFile: CustomTagsByFile,
-    paramsByStreamId: ParamsByStreamId,
+    paramsByFile: ParamsByFile,
     videoTimebase?: number | undefined,
     detectedFps?: number,
     overlayCleanup?: OverlayCleanupSettings | undefined,
@@ -328,19 +344,42 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     let cutDuration = cutToWithAdjustment - cutFromWithAdjustment;
     if (detectedFps != null) cutDuration = Math.max(cutDuration, frameDuration); // ensure at least one frame duration
 
-    // Don't cut if no need: https://github.com/mifi/lossless-cut/issues/50
-    const cutFromArgs = cuttingStart ? ['-ss', cutFromWithAdjustment.toFixed(5)] : [];
-    const cutToArgs = cuttingEnd ? ['-t', cutDuration.toFixed(5)] : [];
+    // Don't cut if not needed: https://github.com/mifi/lossless-cut/issues/50
+    const cutFromArgs = cuttingStart ? ['-ss', formatFfmpegNumber(cutFromWithAdjustment)] : [];
+    const cutToArgs = cuttingEnd ? ['-t', formatFfmpegNumber(cutDuration)] : [];
 
     const copyFileStreamsFiltered = copyFileStreams.filter(({ streamIds }) => streamIds.length > 0);
 
     // remove -avoid_negative_ts make_zero when not cutting start (no -ss), or else some videos get blank first frame in QuickLook
-    const avoidNegativeTsArgs = cuttingStart && avoidNegativeTs && ssBeforeInput ? ['-avoid_negative_ts', String(avoidNegativeTs)] : [];
+    // note: `make_zero`/`make_non_negative` get downgraded to `auto` when copying a cover art stream, or else the
+    // output gets the segment's end time as its duration, see https://github.com/mifi/lossless-cut/issues/3009
+    const effectiveAvoidNegativeTs = getEffectiveAvoidNegativeTs({ avoidNegativeTs, allFilesMeta, copyFileStreams: copyFileStreamsFiltered });
+    const avoidNegativeTsArgs = cuttingStart && effectiveAvoidNegativeTs && ssBeforeInput ? ['-avoid_negative_ts', String(effectiveAvoidNegativeTs)] : [];
+
+    // When seeking after the input (keyframe cut mode off), keep leading non-keyframe packets for audio-only exports,
+    // or else the cut starts late for audio files where not all packets are flagged as keyframes. See isCopyingOnlyAudioStreams
+    const copyInitialNonKeyframesArgs = cuttingStart && !ssBeforeInput && isCopyingOnlyAudioStreams({ allFilesMeta, copyFileStreams: copyFileStreamsFiltered }) ? ['-copyinkf'] : [];
 
     // If cutting multiple files, `-ss` must be before `-i`, regardless of `ssBeforeInput` choice
     // and it seems that `-t` must be after `-i` #896
     const inputFilesArgs = copyFileStreamsFiltered.length > 1
-      ? flatMap(copyFileStreamsFiltered, ({ path }) => [...cutFromArgs, '-i', path, ...cutToArgs])
+      ? copyFileStreamsFiltered.flatMap(({ streamIds, path }) => {
+        const fileParams = paramsByFile.get(path);
+        // Don't cut/seek cover art or images attached by users - it will break them, see https://github.com/mifi/lossless-cut/issues/2884
+        const streamParams = streamIds.map((streamId) => fileParams?.paramsByStream.get(streamId));
+        if (streamIds.length === 1 && streamParams[0]?.disposition === 'attached_pic') {
+          return ['-i', path];
+        }
+
+        const itsOffsetArgs = fileParams?.offset ? ['-itsoffset', formatFfmpegNumber(fileParams.offset)] : [];
+
+        return [
+          ...cutFromArgs,
+          ...itsOffsetArgs,
+          '-i', path,
+          ...cutToArgs,
+        ];
+      })
       : [
         ...(ssBeforeInput ? cutFromArgs : []),
         '-i', copyFileStreamsFiltered[0]!.path,
@@ -373,10 +412,9 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
     invariant(filePath != null);
 
-    const customTagsArgs = [
-      // Main file metadata:
-      ...flatMap(Object.entries(customTagsByFile[filePath] || []), ([key, value]) => ['-metadata', `${key}=${value}`]),
-    ];
+    const customFileMetadataArgs = Object.entries(paramsByFile.get(filePath)?.metadata ?? {}).flatMap(([key, value]) => [
+      '-metadata', `${key}=${value}`,
+    ]);
 
     const overlayCleanupFilter = getOverlayCleanupFilter({ overlayCleanup, videoDimensions });
     let overlayCleanupVideoOutputIndex = 0;
@@ -401,8 +439,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
     const customParamsArgs = (() => {
       const ret: string[] = [];
-      for (const [fileId, fileParams] of paramsByStreamId.entries()) {
-        for (const [streamId, streamParams] of fileParams.entries()) {
+      for (const [fileId, { paramsByStream }] of paramsByFile.entries()) {
+        for (const [streamId, streamParams] of paramsByStream.entries()) {
           const outputIndex = mapInputStreamIndexToOutputIndex(fileId, streamId);
           if (outputIndex != null) {
             const { disposition } = streamParams;
@@ -417,6 +455,44 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
             if (streamParams.bsfHevcMp4toannexb) bitstreamFilters.push('hevc_mp4toannexb');
             if (streamParams.bsfHevcAudInsert) bitstreamFilters.push('hevc_metadata=aud=insert');
 
+            const getFileStreams = () => allFilesMeta[fileId]?.streams;
+            const getStream = () => getFileStreams()?.find((s) => s.index === streamId);
+
+            // Lossless crop via codec bitstream metadata (#643)
+            if (streamParams.crop) {
+              const { left, right, top, bottom } = streamParams.crop;
+              if (left > 0 || right > 0 || top > 0 || bottom > 0) {
+                // Look up codec_name from allFilesMeta to determine the correct bitstream filter
+                const streamInfo = getStream();
+                const codecName = streamInfo?.codec_name;
+
+                const cropParams = `crop_left=${left}:crop_right=${right}:crop_top=${top}:crop_bottom=${bottom}`;
+                if (codecName === 'h264') {
+                  bitstreamFilters.push(`h264_metadata=${cropParams}`);
+                } else if (codecName === 'hevc') {
+                  bitstreamFilters.push(`hevc_metadata=${cropParams}`);
+                }
+              }
+            }
+
+            // Lossless aspect ratio (SAR) via codec bitstream metadata (#643)
+            if (streamParams.aspectRatio) {
+              const { num, den } = streamParams.aspectRatio;
+              if (num > 0 && den > 0) {
+                const streamInfo = getStream();
+                const codecName = streamInfo?.codec_name;
+
+                if (codecName === 'h264') {
+                  bitstreamFilters.push(`h264_metadata=sample_aspect_ratio=${num}/${den}`);
+                } else if (codecName === 'hevc') {
+                  bitstreamFilters.push(`hevc_metadata=sample_aspect_ratio=${num}/${den}`);
+                } else {
+                  // For non-H264/HEVC codecs, use container-level -aspect flag
+                  ret.push('-aspect', `${num}:${den}`);
+                }
+              }
+            }
+
             if (bitstreamFilters.length > 0) {
               ret.push(`-bsf:${outputIndex}`, bitstreamFilters.join(','));
             }
@@ -425,10 +501,9 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
               ret.push(`-tag:${outputIndex}`, streamParams.tag);
             }
 
-            // custom stream metadata tags
-            const { customTags } = streamParams;
-            if (customTags != null) {
-              for (const [tag, value] of Object.entries(customTags)) {
+            // custom stream metadata
+            if (streamParams.metadata != null) {
+              for (const [tag, value] of Object.entries(streamParams.metadata)) {
                 ret.push(`-metadata:s:${outputIndex}`, `${tag}=${value}`);
               }
             }
@@ -466,6 +541,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
       ...avoidNegativeTsArgs,
 
+      ...copyInitialNonKeyframesArgs,
+
       ...mapStreamsArgs,
 
       ...getPreserveMetadata(),
@@ -474,10 +551,10 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
       ...(shortestFlag ? ['-shortest'] : []),
 
-      ...getMovFlags({ preserveMovData, movFastStart }),
-      ...getMatroskaFlags(),
+      ...getMovFlags({ outFormat, preserveMovData, movFastStart }),
+      ...getMatroskaFlags(outFormat),
 
-      ...customTagsArgs,
+      ...customFileMetadataArgs,
 
       ...customParamsArgs,
 
@@ -499,7 +576,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   }, [appendFfmpegCommandLog, cutFromAdjustmentFrames, cutToAdjustmentFrames, filePath, getOutputPlaybackRateArgs, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart]);
 
   // inspired by https://gist.github.com/fernandoherreradelasheras/5eca67f4200f1a7cc8281747da08496e
-  const cutEncodeSmartPart = useCallback(async ({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate, videoTimebase, allFilesMeta, copyFileStreams, videoStreamIndex, ffmpegExperimental, overlayCleanup, videoDimensions }: {
+  const cutEncodeSmartPart = useCallback(async ({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate, videoTimebase, allFilesMeta, copyFileStreams, videoStreamIndex, ffmpegExperimental, hasBFrames, overlayCleanup, videoDimensions }: {
     cutFrom: number,
     cutTo: number,
     outPath: string,
@@ -511,6 +588,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     copyFileStreams: CopyfileStreams,
     videoStreamIndex: number,
     ffmpegExperimental: boolean,
+    hasBFrames: number | undefined,
     overlayCleanup?: OverlayCleanupSettings | undefined,
     videoDimensions?: { width: number, height: number } | undefined,
   }) => {
@@ -559,10 +637,10 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       // No progress if we set loglevel warning :(
       // '-loglevel', 'warning',
 
-      '-ss', cutFrom.toFixed(5), // if we don't -ss before -i, seeking will be slow for long files, see https://github.com/mifi/lossless-cut/issues/126#issuecomment-1135451043
+      '-ss', formatFfmpegNumber(cutFrom), // if we don't -ss before -i, seeking will be slow for long files, see https://github.com/mifi/lossless-cut/issues/126#issuecomment-1135451043
       '-i', filePath,
       '-ss', '0', // If we don't do this, the output seems to start with an empty black after merging with the encoded part
-      '-t', (cutTo - cutFrom).toFixed(5),
+      '-t', formatFfmpegNumber(cutTo - cutFrom),
 
       ...mapStreamsArgs,
 
@@ -570,6 +648,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       '-ignore_unknown',
 
       ...getVideoTimescaleArgs(videoTimebase),
+      ...(hasBFrames ? ['-bf', String(hasBFrames)] : []),
 
       ...getExperimentalArgs(ffmpegExperimental),
 
@@ -581,7 +660,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   }, [appendFfmpegCommandLog, filePath]);
 
   const cutMultiple = useCallback(async ({
-    outputDir, customOutDir, segments: segmentsIn, cutFileNames, fileDuration, rotation, detectedFps, onProgress: onTotalProgress, keyframeCut, copyFileStreams, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, customTagsByFile, paramsByStreamId, chapters, overlayCleanup, videoDimensions,
+    outputDir, customOutDir, segments: segmentsIn, cutFileNames, fileDuration, rotation, detectedFps, onProgress: onTotalProgress, keyframeCut, copyFileStreams, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, paramsByFile, chapters, overlayCleanup, videoDimensions,
   }: {
     outputDir: string,
     customOutDir: string | undefined,
@@ -603,14 +682,15 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     preserveChapters: boolean,
     movFastStart: boolean,
     avoidNegativeTs: AvoidNegativeTs | undefined,
-    customTagsByFile: CustomTagsByFile,
-    paramsByStreamId: ParamsByStreamId,
+    paramsByFile: ParamsByFile,
     chapters: Chapter[] | undefined,
     overlayCleanup?: OverlayCleanupSettings | undefined,
     videoDimensions?: { width: number, height: number } | undefined,
   }) => {
-    console.log('customTagsByFile', customTagsByFile);
-    console.log('paramsByStreamId', paramsByStreamId);
+    invariant(filePath != null);
+    await Promise.all([...new Set([filePath, ...copyFileStreams.filter(({ streamIds }) => streamIds.length > 0).map(({ path }) => path)])].map(assertFileExists));
+    invariant(filePath != null);
+    console.log('paramsByFile', paramsByFile);
 
     const segments = getGuaranteedSegments(segmentsIn, fileDuration);
     await ensureOutputDirExists(outputDir);
@@ -643,7 +723,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         // simple lossless cut
         invariant(outFormat != null);
         await losslessCutSingle({
-          cutFrom: desiredCutFrom, cutTo, chaptersPath, outPath: finalOutPath, copyFileStreams, keyframeCut, avoidNegativeTs, fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, customTagsByFile, paramsByStreamId, onProgress: (progress) => onSingleProgress(i, progress),
+          cutFrom: desiredCutFrom, cutTo, chaptersPath, outPath: finalOutPath, copyFileStreams, keyframeCut, avoidNegativeTs, fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, paramsByFile, onProgress: (progress) => onSingleProgress(i, progress),
         });
         return { path: finalOutPath, created: true };
       }
@@ -678,7 +758,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         invariant(sourceCodecParams.videoTimebase != null);
         invariant(filePath != null);
         invariant(outFormat != null);
-        await cutEncodeSmartPart({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate: encCustomBitrate != null ? encCustomBitrate * 1000 : sourceCodecParams.videoBitrate, videoStreamIndex: videoStream.index, videoTimebase: sourceCodecParams.videoTimebase, allFilesMeta, copyFileStreams: copyFileStreamsFiltered, ffmpegExperimental, overlayCleanup, videoDimensions });
+        await cutEncodeSmartPart({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate: encCustomBitrate != null ? encCustomBitrate * 1000 : sourceCodecParams.videoBitrate, videoStreamIndex: videoStream.index, videoTimebase: sourceCodecParams.videoTimebase, allFilesMeta, copyFileStreams: copyFileStreamsFiltered, ffmpegExperimental, hasBFrames: sourceCodecParams.videoStream.has_b_frames, overlayCleanup, videoDimensions });
       }
 
       const cutEncodeWholePart = async () => {
@@ -716,7 +796,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
       // for smart cut we need to use keyframe cut here, and no avoid_negative_ts
       await losslessCutSingle({
-        cutFrom: losslessCutFrom, cutTo, chaptersPath, outPath: losslessPartOutPath, copyFileStreams: copyFileStreamsFiltered, keyframeCut: true, avoidNegativeTs: undefined, fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, customTagsByFile, paramsByStreamId, videoTimebase, onProgress,
+        cutFrom: losslessCutFrom, cutTo, chaptersPath, outPath: losslessPartOutPath, copyFileStreams: copyFileStreamsFiltered, keyframeCut: true, avoidNegativeTs: undefined, fileDuration, rotation, allFilesMeta, outFormat, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMovData, preserveChapters, movFastStart, paramsByFile, videoTimebase, onProgress,
       });
 
       // We don't need to concat, just return the single cut file (we may need smart cut in other segments though)
@@ -768,7 +848,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
     if (await shouldSkipExistingFile(mergedOutFilePath)) return;
 
-    const chapters = await createChaptersFromSegments({ segmentPaths, chapterNames });
+    const chapters = await createChaptersFromSegments({ paths: segmentPaths, defaultChapterNames: chapterNames });
 
     const metadataFromPath = segmentPaths[0];
     invariant(metadataFromPath != null);
@@ -912,12 +992,33 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       }
     }
 
+    // Some files (e.g. DV/DVCPRO .mov) have an audio channel layout that ffmpeg cannot resample or
+    // downmix, which makes the encode fail. Relabel the channels first so that it can.
+    // We don't pass -map, so ffmpeg picks one audio stream by itself. Therefore only apply the filter
+    // when every audio stream has the same channel count, or the filter might not match the picked stream.
+    let audioFilterArgs: string[] = [];
+    if (audio != null && audio !== 'copy') {
+      try {
+        const audioStreams = (await readFileFfprobeMeta(filePathArg)).streams.filter((s) => s.codec_type === 'audio');
+        const unsupportedStream = audioStreams.find((s) => hasCustomChannelLayout(s.channel_layout));
+        const sameChannelCount = new Set(audioStreams.map((s) => s.channels)).size === 1;
+        if (unsupportedStream != null && sameChannelCount) {
+          const filter = getFixChannelLayoutFilter({ channels: unsupportedStream.channels, channelLayout: unsupportedStream.channel_layout });
+          if (filter != null) audioFilterArgs = ['-af', filter];
+        }
+      } catch (err) {
+        // don't fail the conversion just because we couldn't probe it
+        console.warn('Failed to probe audio channel layout', err);
+      }
+    }
+
     const ffmpegArgs = [
       '-hide_banner',
-
+      ...((video === 'lq' || video === 'hq') ? getHwaccelArgs(ffmpegHwaccel) : []),
       '-i', filePathArg,
       ...videoArgs,
       ...audioArgs,
+      ...audioFilterArgs,
       '-sn',
       '-y', outPath,
     ];
@@ -931,22 +1032,18 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     invariant(outPath != null);
     await transferTimestamps({ inPath: filePathArg, outPath, duration, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart });
     return outPath;
-  }, [appendFfmpegCommandLog, html5ifyDummy, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart]);
+  }, [appendFfmpegCommandLog, ffmpegHwaccel, html5ifyDummy, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart]);
 
   // https://stackoverflow.com/questions/34118013/how-to-determine-webm-duration-using-ffprobe
-  const fixInvalidDuration = useCallback(async ({ fileFormat, customOutDir, onProgress }: {
-    fileFormat: string,
-    customOutDir?: string | undefined,
+  const fixInvalidDuration = useCallback(async ({ filePath: filePathArg, outPath, onProgress }: {
+    filePath: string,
+    outPath: string,
     onProgress: (a: number) => void,
   }) => {
-    invariant(filePath != null);
-    const ext = getOutFileExtension({ outFormat: fileFormat, filePath });
-    const outPath = getSuffixedOutPath({ customOutDir, filePath, nameSuffix: `reformatted${ext}` });
-
     const ffmpegArgs = [
       '-hide_banner',
 
-      '-i', filePath,
+      '-i', filePathArg,
 
       // https://github.com/mifi/lossless-cut/issues/1415
       '-map_metadata', '0',
@@ -961,10 +1058,38 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     const result = await runFfmpegWithProgress({ ffmpegArgs, onProgress });
     logStdoutStderr(result);
 
-    await transferTimestamps({ inPath: filePath, outPath, duration: undefined, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart });
+    return outPath;
+  }, [appendFfmpegCommandLog]);
+
+  // https://github.com/mifi/lossless-cut/issues/2111
+  const decimate = useCallback(async ({ filePath: filePathArg, outPath, n, fps }: {
+    n: number,
+    fps: number,
+    filePath: string,
+    outPath: string,
+  }) => {
+    const ffmpegArgs = [
+      '-hide_banner',
+
+      // https://stackoverflow.com/questions/73710657/remove-all-non-keyframes-from-h-264-avc-video-without-re-encoding
+      // https://stackoverflow.com/questions/67088473/remove-all-non-key-frames-from-video-without-re-encoding
+      // '-discard', 'nokey', // doesn't seem to work with hevc, so use noise=drop=not(key) instead
+      // https://chatgpt.com/share/6a1c3be1-1064-83ec-b5c1-fa91ddf3cde8
+      '-i', filePathArg,
+      '-map', 'v:0',
+      '-c', 'copy',
+      '-bsf:v', `noise=drop=not(key),noise=drop='mod(n\\,${formatFfmpegNumber(n)})',setts=ts='N/${formatFfmpegNumber(fps)}/TB_OUT'`,
+      '-an',
+      '-ignore_unknown',
+      '-y', outPath,
+    ];
+
+    appendFfmpegCommandLog(ffmpegArgs);
+    const result = await runFfmpeg(ffmpegArgs);
+    logStdoutStderr(result);
 
     return outPath;
-  }, [appendFfmpegCommandLog, filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart]);
+  }, [appendFfmpegCommandLog]);
 
   function getPreferredCodecFormat(stream: LiteFFprobeStream) {
     const map = {
@@ -1096,6 +1221,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     customOutDir: string | undefined, streams: FFprobeStream[],
   }) => {
     invariant(filePath != null);
+    await assertFileExists(filePath);
 
     const attachmentStreams = streams.filter((s) => s.codec_type === 'attachment');
     const nonAttachmentStreams = streams.filter((s) => s.codec_type !== 'attachment');
@@ -1110,7 +1236,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
   }, [extractAttachmentStreams, extractNonAttachmentStreams, filePath]);
 
   return {
-    cutMultiple, concatFiles, html5ify, html5ifyDummy, fixInvalidDuration, concatCutSegments, extractStreams, tryDeleteFiles,
+    cutMultiple, concatFiles, html5ify, html5ifyDummy, fixInvalidDuration, decimate, concatCutSegments, extractStreams, tryDeleteFiles,
   };
 }
 

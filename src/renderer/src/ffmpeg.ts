@@ -9,14 +9,17 @@ import invariant from 'tiny-invariant';
 import { pcmAudioCodecs, isMov } from './util/streams';
 import { isExecaError } from './util';
 import { isDurationValid } from './segments';
+import z from 'zod';
 import type { FFprobeChapter, FFprobeFormat, FFprobeProbeResult, FFprobeStream } from '../../common/ffprobe';
 import { parseSrt, parseSrtToSegments } from './edlFormats';
 import { UnsupportedFileError, UserFacingError } from '../errors';
 import mainApi from './mainApi';
+import { combineChapters } from '../../common/chapters';
+import { parseFfprobeDuration } from '../../common/util';
 
 const { ffmpeg } = window.require('@electron/remote').require('./index.js');
 
-const { renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, runFfprobe, getFfmpegPath, setCustomFfPath } = ffmpeg;
+const { renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, runFfprobe, getFfmpegPath, setCustomFfPath, checkFfExists } = ffmpeg;
 
 
 export { renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, getFfmpegPath, setCustomFfPath };
@@ -186,9 +189,8 @@ export function getSafeCutTime(frames: Frame[], cutTime: number, nextMode: boole
   return frames[index - 1]!.time;
 }
 
-export function findNearestKeyFrameTime({ frames, time, direction, fps }: { frames: Frame[], time: number, direction: number, fps: number | undefined }) {
-  const sigma = fps ? (1 / fps) : 0.1;
-  const keyframes = frames.filter((f) => f.keyframe && (direction > 0 ? f.time > time + sigma : f.time < time - sigma));
+export function findNearestKeyFrameTime({ frames, time, direction }: { frames: Frame[], time: number, direction: number }) {
+  const keyframes = frames.filter((f) => f.keyframe && (direction > 0 ? f.time >= time : f.time <= time));
   if (keyframes.length === 0) return undefined;
   const nearestKeyFrame = sortBy(keyframes, (keyframe) => (direction > 0 ? keyframe.time - time : time - keyframe.time))[0];
   if (!nearestKeyFrame) return undefined;
@@ -213,22 +215,6 @@ export function tryMapChaptersToEdl(chapters: FFprobeChapter[]) {
   } catch (err) {
     console.error('Failed to read chapters from file', err);
     return [];
-  }
-}
-
-export async function createChaptersFromSegments({ segmentPaths, chapterNames }: { segmentPaths: string[], chapterNames?: (string | undefined)[] | undefined }) {
-  if (!chapterNames) return undefined;
-  try {
-    const durations = await pMap(segmentPaths, async (segmentPath) => (await getDuration(segmentPath)) ?? 0, { concurrency: 3 });
-    let timeAt = 0;
-    return durations.map((duration, i) => {
-      const ret = { start: timeAt, end: timeAt + duration, name: chapterNames[i] };
-      timeAt += duration;
-      return ret;
-    });
-  } catch (err) {
-    console.error('Failed to create chapters from segments', err);
-    return undefined;
   }
 }
 
@@ -559,12 +545,55 @@ export function getTimecodeFromStreams(streams: FFprobeStream[]) {
   return foundTimecode;
 }
 
+const ffprobeVersionSchema = z.object({
+  program_version: z.object({
+    version: z.string(),
+    copyright: z.string().optional(),
+    compiler_ident: z.string().optional(),
+    configuration: z.string().optional(),
+  }),
+});
+
 export async function runFfmpegStartupCheck() {
+  // will throw ENOENT if the executables don't exist (e.g. custom FFmpeg directory pointing to a location without them)
+  await checkFfExists('ffmpeg');
+  await checkFfExists('ffprobe');
+
   // will throw if exit code != 0
   await runFfmpeg(['-hide_banner', '-f', 'lavfi', '-i', 'nullsrc=s=256x256:d=1', '-f', 'null', '-']);
+  const { stdout } = await runFfprobe(['-v', '0', '-of', 'json', '-show_program_version']);
+  return ffprobeVersionSchema.parse(JSON.parse(new TextDecoder().decode(stdout)));
 }
 
 // https://superuser.com/questions/543589/information-about-ffmpeg-command-line-options
 export const getExperimentalArgs = (ffmpegExperimental: boolean) => (ffmpegExperimental ? ['-strict', 'experimental'] : []);
 
 export const getVideoTimescaleArgs = (videoTimebase: number | undefined) => (videoTimebase != null ? ['-video_track_timescale', String(videoTimebase)] : []);
+
+export async function createChaptersFromSegments({ paths, defaultChapterNames, useFileChapters }: {
+  paths: string[],
+  defaultChapterNames?: (string | undefined)[] | undefined,
+  useFileChapters?: boolean,
+}) {
+  if (defaultChapterNames == null && !useFileChapters) return undefined;
+
+  try {
+    const filesMeta = await pMap(paths, async (path) => readFileFfprobeMeta(path), { concurrency: 3 });
+
+    return combineChapters({
+      files: filesMeta.map((meta) => ({
+        duration: parseFfprobeDuration(meta.format.duration) ?? 0,
+        chapters: meta.chapters.map((chapter) => ({
+          start: parseFloat(chapter.start_time),
+          end: parseFloat(chapter.end_time),
+          name: chapter.tags.title,
+        })),
+      })),
+      defaultNames: defaultChapterNames,
+      useFileChapters: useFileChapters === true,
+    });
+  } catch (err) {
+    console.error('Failed to create chapters', err);
+    return undefined;
+  }
+}

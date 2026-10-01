@@ -17,10 +17,13 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import electronUnhandled from 'electron-unhandled';
-import { fileTypeFromFile } from 'file-type/node';
+import { fileTypeFromFile } from 'file-type';
 import type { Asyncify } from 'type-fest';
 // eslint-disable-next-line import/no-extraneous-dependencies
 import { installExtension, REACT_DEVELOPER_TOOLS } from 'electron-devtools-installer';
+
+import { isIntegrationTestBuild } from './testProfile.js';
+import { appEventSchema, createAppEventBus, type AppEvent } from './appEvents.js';
 
 import logger, { logFilePath } from './logger.js';
 import menu from './menu.js';
@@ -39,8 +42,10 @@ import type { ApiActionRequest } from '../common/types.js';
 import * as ffmpeg from './ffmpeg.js';
 import * as compatPlayer from './compatPlayer.js';
 import { downloadMediaUrl } from './ffmpeg.js';
+import { isAllowedExternalUrl } from './externalUrls.js';
+import { hasDisabledNetworking, setDisableNetworking } from './networking.js';
 
-const windowsAppUserModelId = 'com.zkp.losslesscut';
+const windowsAppUserModelId = isIntegrationTestBuild ? 'com.zkp.losslesscut.upstreamtest' : 'com.zkp.losslesscut';
 const legacyPlaybackCacheDirName = 'LosslessCut-ZKP-playback-cache';
 const playbackStreamScheme = 'llc-media';
 
@@ -53,7 +58,7 @@ interface ActivePlaybackStream {
 
 const activePlaybackStreams = new Map<string, ActivePlaybackStream>();
 
-electronUnhandled({ showDialog: true, logger: (err) => logger.error('electron-unhandled', err) });
+electronUnhandled({ showDialog: !process.argv.includes('--diagnostic-headless'), logger: (err) => logger.error('electron-unhandled', err) });
 
 // https://chromestatus.com/feature/5748496434987008
 // https://peter.sh/experiments/chromium-command-line-switches/
@@ -67,7 +72,7 @@ protocol.registerSchemesAsPrivileged([{
 remote.initialize();
 
 
-app.name = appName;
+app.name = isIntegrationTestBuild ? `${appName} Upstream Test` : appName;
 
 if (isWindows) {
   // in order to set the title on OS notifications on Windows, this needs to be set to app.name
@@ -85,8 +90,18 @@ let mainWindow: BrowserWindow | null;
 let askBeforeClose = false;
 let rendererReady = false;
 let newVersion: string | undefined;
-let disableNetworking: boolean;
 let diagnosticHeadless = false;
+
+export type { AppEvent };
+const appEventBus = createAppEventBus();
+const onAwaitAppEvent = appEventBus.awaitEvent;
+
+ipcMain.on('appEvent', (event, payload: unknown) => {
+  if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+  const parsed = appEventSchema.safeParse(payload);
+  if (parsed.success) appEventBus.emit(parsed.data);
+  else logger.warn('Rejected invalid renderer application event');
+});
 
 const isEnoentError = (err: unknown) => err instanceof Error && 'code' in err && err.code === 'ENOENT';
 
@@ -112,7 +127,7 @@ const getPlaybackContentType = (path: string) => {
 };
 
 const parseByteRange = (rangeHeader: string | null, size: number) => {
-  if (rangeHeader == null) return { start: 0, end: Math.max(size - 1, 0), partial: false };
+  if (rangeHeader == null) return { start: 0, end: size - 1, partial: false };
   const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
   if (match == null || (match[1] === '' && match[2] === '')) return undefined;
 
@@ -168,7 +183,10 @@ const cleanupPlaybackStreams = async () => {
 };
 
 const handlePlaybackStreamRequest = (request: Request) => {
-  const token = new URL(request.url).pathname.split('/').find(Boolean);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
+  const url = new URL(request.url);
+  if (url.hostname !== 'stream') return new Response(null, { status: 404 });
+  const token = url.pathname.split('/').find(Boolean);
   const entry = token != null ? activePlaybackStreams.get(token) : undefined;
   if (entry == null) return new Response('Playback stream not found', { status: 404 });
 
@@ -250,19 +268,24 @@ const cleanupStalePlaybackCaches = async ({ allowMultipleInstances }: { allowMul
 const openFiles = (paths: string[]) => mainWindow!.webContents.send('openFiles', paths);
 
 let apiActionRequestsId = 0;
-const apiActionRequests = new Map<number, () => void>();
+const apiActionRequests = new Map<number, (error?: string) => void>();
 
 async function sendApiAction(action: string, args?: unknown[]) {
-  try {
-    const id = apiActionRequestsId;
-    apiActionRequestsId += 1;
-    mainWindow!.webContents.send('apiAction', { id, action, args } satisfies ApiActionRequest);
-    await new Promise<void>((resolve) => {
-      apiActionRequests.set(id, resolve);
+  if (mainWindow == null || !rendererReady) throw new Error('The player is not ready');
+  const id = apiActionRequestsId++;
+  await new Promise<void>((resolve, reject) => {
+    apiActionRequests.set(id, (error) => {
+      apiActionRequests.delete(id);
+      if (error != null) reject(new Error(error));
+      else resolve();
     });
-  } catch (err) {
-    logger.error('sendApiAction', err);
-  }
+    try {
+      mainWindow!.webContents.send('apiAction', { id, action, args } satisfies ApiActionRequest);
+    } catch (error) {
+      apiActionRequests.delete(id);
+      reject(error);
+    }
+  });
 }
 
 // https://github.com/electron/electron/issues/526#issuecomment-563010533
@@ -325,6 +348,14 @@ function createWindow() {
   if (savedBounds.isMaximized) mainWindow.maximize();
 
   remote.enable(mainWindow.webContents);
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url !== mainWindow?.webContents.getURL()) event.preventDefault();
+  });
+  mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedExternalUrl(url)) void openExternal(url).catch((error) => logger.warn('Failed to open external link', error));
+    return { action: 'deny' };
+  });
 
   attachContextMenu(mainWindow);
 
@@ -343,6 +374,7 @@ function createWindow() {
     // in an array if your app supports multi windows, this is the time
     // when you should delete the corresponding element.
     mainWindow = null;
+    for (const complete of apiActionRequests.values()) complete('The player was closed');
     cleanupPlaybackStreams().catch((err) => logger.warn('Failed to close playback streams', err));
   });
 
@@ -376,9 +408,18 @@ function createWindow() {
   mainWindow.on('move', debouncedSaveWindowState);
 }
 
+async function openExternal(url: string) {
+  if (hasDisabledNetworking()) {
+    logger.warn('openExternal blocked because networking is disabled', url);
+    return;
+  }
+  if (!isAllowedExternalUrl(url)) throw new Error('Unsupported external URL');
+  await shell.openExternal(url);
+}
+
 function updateMenu() {
   assert(mainWindow);
-  menu({ app, mainWindow, newVersion, isStoreBuild });
+  menu({ app, mainWindow, newVersion, isStoreBuild, openExternal });
 }
 
 async function changeLanguage(language: string | null) {
@@ -526,7 +567,8 @@ async function init() {
 
     ipcMain.handle('showItemInFolder', (_e, path) => shell.showItemInFolder(path));
 
-    ipcMain.handle('createPlaybackStream', async (_e, sourcePath: unknown) => {
+    ipcMain.handle('createPlaybackStream', async (event, sourcePath: unknown) => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid playback request sender');
       if (typeof sourcePath !== 'string') return { errorCode: 'EINVAL', errorMessage: 'Invalid playback source path' };
       try {
         return await createPlaybackStream(sourcePath);
@@ -539,7 +581,8 @@ async function init() {
       }
     });
 
-    ipcMain.handle('releasePlaybackStream', async (_e, token: unknown) => {
+    ipcMain.handle('releasePlaybackStream', async (event, token: unknown) => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return false;
       if (typeof token !== 'string') return false;
       return releasePlaybackStream(token);
     });
@@ -554,8 +597,10 @@ async function init() {
 
     ipcMain.handle('showDiagnosticLogInFolder', () => shell.showItemInFolder(logFilePath));
 
-    ipcMain.on('apiActionResponse', (_e, { id }) => {
-      apiActionRequests.get(id)?.();
+    ipcMain.on('apiActionResponse', (event, response: unknown) => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+      const parsed = z.object({ id: z.number().int().nonnegative(), error: z.string().optional() }).safeParse(response);
+      if (parsed.success) apiActionRequests.get(parsed.data.id)?.(parsed.data.error);
     });
 
     logger.info('Waiting for app to become ready');
@@ -571,7 +616,7 @@ async function init() {
     }
     const { settingsJson } = argv;
 
-    ({ disableNetworking } = argv);
+    setDisableNetworking(argv['disableNetworking']);
 
     if (settingsJson != null) {
       logger.info('initializing settings', settingsJson);
@@ -585,7 +630,7 @@ async function init() {
 
     if (httpApi != null) {
       const port = typeof httpApi === 'number' ? httpApi : 8080;
-      const { startHttpServer } = HttpServer({ port, onKeyboardAction: sendApiAction });
+      const { startHttpServer } = HttpServer({ port, onKeyboardAction: sendApiAction, onAwaitAppEvent });
       await startHttpServer();
       logger.info('HTTP API listening on port', port);
     }
@@ -604,7 +649,7 @@ async function init() {
 
     const enableUpdateCheck = configStore.get('enableUpdateCheck');
 
-    if (!diagnosticHeadless && !disableNetworking && enableUpdateCheck && !isStoreBuild) {
+    if (!diagnosticHeadless && !hasDisabledNetworking() && enableUpdateCheck && !isStoreBuild) {
       newVersion = await checkNewVersion();
       // newVersion = '1.2.3';
       if (newVersion) updateMenu();
@@ -627,13 +672,13 @@ function quitApp() {
   timers.setTimeout(1000).then(() => electron.app.quit());
 }
 
-const hasDisabledNetworking = () => !!disableNetworking;
-
 const setProgressBar = (v: number) => mainWindow?.setProgressBar(v);
 
 function sendOsNotification(options: NotificationConstructorOptions) {
   if (!Notification.isSupported()) return;
   const notification = new Notification(options);
+  // Note: For notifications on macOS, your application will need to be code-signed in order for notification events to emit correctly. This requirement stems from the underlying UNNotification API provided by Apple. Unsigned binaries will emit a `failed` event when notification APIs are called.
+  // https://www.electronjs.org/docs/latest/tutorial/notifications#macos
   notification.on('failed', (_e, error) => logger.warn('Notification failed', error));
   notification.show();
 }
@@ -646,6 +691,11 @@ const remoteApi = {
   quitApp,
   setProgressBar,
   sendOsNotification,
+  writeClipboardText: (text: string) => electron.clipboard.writeText(text),
+  readClipboardText: () => electron.clipboard.readText(),
+  openExternal,
+  openPath: (path: string) => shell.openPath(path),
+  showItemInFolder: (path: string) => shell.showItemInFolder(path),
 };
 
 export type RemoteApi = typeof remoteApi;
