@@ -99,6 +99,10 @@ export default function useUserSettingsRoot() {
   useEffect(() => safeSetConfig({ autoAdvanceOnCurrentFileRemoved }), [autoAdvanceOnCurrentFileRemoved]);
   const [enablePlaybackCopyFallback, setEnablePlaybackCopyFallback] = useState(safeGetConfigInitial('enablePlaybackCopyFallback'));
   useEffect(() => safeSetConfig({ enablePlaybackCopyFallback }), [enablePlaybackCopyFallback]);
+  const [playbackBufferCount, setPlaybackBufferCount] = useState(safeGetConfigInitial('playbackBufferCount'));
+  useEffect(() => safeSetConfig({ playbackBufferCount }), [playbackBufferCount]);
+  const [playbackBufferBudgetMb, setPlaybackBufferBudgetMb] = useState(safeGetConfigInitial('playbackBufferBudgetMb'));
+  useEffect(() => safeSetConfig({ playbackBufferBudgetMb }), [playbackBufferBudgetMb]);
   const [loopCurrentVideo, setLoopCurrentVideo] = useState(safeGetConfigInitial('loopCurrentVideo'));
   useEffect(() => safeSetConfig({ loopCurrentVideo }), [loopCurrentVideo]);
   const [loopCurrentSegment, setLoopCurrentSegment] = useState(safeGetConfigInitial('loopCurrentSegment'));
@@ -267,6 +271,8 @@ export default function useUserSettingsRoot() {
     autoPlayNextFolderPlaylistFile,
     autoAdvanceOnCurrentFileRemoved,
     enablePlaybackCopyFallback,
+    playbackBufferCount,
+    playbackBufferBudgetMb,
     loopCurrentVideo,
     loopCurrentSegment,
     autoSaveProjectFile,
@@ -351,6 +357,8 @@ export default function useUserSettingsRoot() {
     setAutoPlayNextFolderPlaylistFile,
     setAutoAdvanceOnCurrentFileRemoved,
     setEnablePlaybackCopyFallback,
+    setPlaybackBufferCount,
+    setPlaybackBufferBudgetMb,
     setLoopCurrentVideo,
     setLoopCurrentSegment,
     setAutoSaveProjectFile,

@@ -68,6 +68,8 @@ export interface Config {
   autoPlayNextFolderPlaylistFile: boolean,
   autoAdvanceOnCurrentFileRemoved: boolean,
   enablePlaybackCopyFallback: boolean,
+  playbackBufferCount: number,
+  playbackBufferBudgetMb: number,
   loopCurrentVideo: boolean,
   loopCurrentSegment: boolean,
   autoSaveProjectFile: boolean,

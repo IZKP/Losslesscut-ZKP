@@ -119,6 +119,8 @@ const defaults: Config = {
   autoPlayNextFolderPlaylistFile: true,
   autoAdvanceOnCurrentFileRemoved: false,
   enablePlaybackCopyFallback: false,
+  playbackBufferCount: 3,
+  playbackBufferBudgetMb: 256,
   loopCurrentVideo: false,
   loopCurrentSegment: false,
   autoSaveProjectFile: true,

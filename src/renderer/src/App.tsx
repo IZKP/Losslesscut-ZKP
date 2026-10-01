@@ -10,7 +10,7 @@ import { produce } from 'immer';
 import screenfull from 'screenfull';
 import type { IpcRendererEvent } from 'electron';
 import { IoMdMenu } from 'react-icons/io';
-import { createWorker, PSM } from 'tesseract.js';
+import { PlaybackBuffers, getBufferTargets, type BufferedPlayer } from './util/playbackBuffers';
 import type { Worker as TesseractWorker } from 'tesseract.js';
 
 import fromPairs from 'lodash/fromPairs';
@@ -285,6 +285,7 @@ interface OverlayCleanupSelectionDraft {
 }
 
 interface PreparedPlaybackSource {
+  bufferEntry?: BufferedPlayer,
   video?: HTMLVideoElement,
   sourcePath: string,
   uri: string,
@@ -838,7 +839,7 @@ function App() {
   const reportedMissingCurrentFileRef = useRef<string>(undefined);
 
   const allUserSettings = useUserSettingsRoot();
-  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel } = allUserSettings.settings;
+  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, playbackBufferCount, playbackBufferBudgetMb, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel } = allUserSettings.settings;
   const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, setLoopCurrentVideo, setLoopCurrentSegment, prefersReducedMotion } = allUserSettings;
 
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(!simpleMode);
@@ -878,6 +879,12 @@ function App() {
     void appendDiagnosticLog(entry).catch((err) => console.error('Failed to write diagnostic log', err));
   }, [workingRef]);
 
+  const [playbackBuffers] = useState(() => new PlaybackBuffers({
+    createVideo: () => document.createElement('video'),
+    open: createPlaybackStream, close: releasePlaybackStream, event: diagnosticLog,
+  }));
+  const releasePreparedVideo = useCallback((video: HTMLVideoElement) => playbackBuffers.park(video), [playbackBuffers]);
+
   const getCachedFfprobeMeta = useCallback((path: string) => {
     const existing = ffprobeMetaCacheRef.current.get(path);
     if (existing != null) return existing;
@@ -887,13 +894,16 @@ function App() {
         if (key !== currentFilePathRef.current) { ffprobeMetaCacheRef.current.delete(key); break; }
       }
     }
-    const promise = readFileFfprobeMeta(path).catch((err) => {
+    const promise = readFileFfprobeMeta(path).then((meta) => {
+      playbackBuffers.updateMetadata(path, Number(meta.format.size), Number(meta.format.duration));
+      return meta;
+    }).catch((err) => {
       ffprobeMetaCacheRef.current.delete(path);
       throw err;
     });
     ffprobeMetaCacheRef.current.set(path, promise);
     return promise;
-  }, []);
+  }, [playbackBuffers]);
 
   const prefetchFolderPlaylistMetadata = useCallback((paths: string[], currentPath: string) => {
     const generation = ffprobePrefetchGenerationRef.current + 1;
@@ -952,7 +962,6 @@ function App() {
   const ffprobePrefetchGenerationRef = useRef(0);
   const ffprobePrefetchTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const lastFolderPlaylistPrefetchKeyRef = useRef<string>(undefined);
-  const warmVideosRef = useRef(new Map<string, { video: HTMLVideoElement, promise: ReturnType<typeof createPlaybackStream>, claimed: boolean }>());
   const switchTimingRef = useRef<{ path: string, started: number, last: number }>(undefined);
   const activePlaylistFiles = playlistPage === 'batch' ? batchFiles : folderPlaylistFiles;
 
@@ -966,56 +975,30 @@ function App() {
   }, [activePlaylistFiles, filePath, playlistPage, prefetchFolderPlaylistMetadata]);
 
   useEffect(() => {
-    const cache = warmVideosRef.current;
-    // loadMedia clears filePath while loading project state; retain the upcoming streams through that reset.
+    playbackBuffers.configure(playbackBufferCount, playbackBufferBudgetMb);
     if (filePath == null) return;
-    const index = activePlaylistFiles.findIndex((entry) => entry.path === filePath);
-    const nextPaths = index === -1 ? [] : activePlaylistFiles.slice(index + 1).filter((entry) => !entry.missing).slice(0, 2).map((entry) => entry.path);
-    diagnosticLog('preload.queue', { mode: playlistPage, paths: nextPaths });
-    for (const [path, entry] of cache) {
-      if (nextPaths.includes(path) || path === filePath) continue;
-      cache.delete(path);
-      entry.video.removeAttribute('src');
-      entry.video.load();
-      entry.promise.then((result) => {
-        if (!entry.claimed && result.token) return releasePlaybackStream(result.token);
-        return undefined;
-      }).catch(console.warn);
-    }
-    for (const path of nextPaths) {
-      if (cache.has(path)) continue;
-      const video = document.createElement('video');
-      video.muted = true;
-      video.preload = 'auto';
-      const entry = { video, promise: createPlaybackStream(path), claimed: false };
-      cache.set(path, entry);
-      const started = performance.now();
-      video.onloadeddata = () => {
-        diagnosticLog('preload.frameReady', { path, durationMs: Math.round(performance.now() - started) });
-        // Enough data for the first frame; avoid reading whole recordings in the background.
-        video.preload = 'metadata';
-      };
-      video.onerror = () => diagnosticLog('preload.error', { path, message: video.error?.message });
-      entry.promise.then((result) => {
-        if (cache.get(path) !== entry || entry.claimed || !result.url) return;
-        video.src = result.url;
-        video.load();
-      }).catch(console.warn);
-    }
-  }, [activePlaylistFiles, diagnosticLog, filePath, playlistPage, workingRef]);
+    const paths = getBufferTargets(activePlaylistFiles, filePath, playbackBufferCount);
+    playbackBuffers.setTargets(paths);
+    diagnosticLog('preload.queue', { mode: playlistPage, paths });
+    // Give the foreground decoder first access to disk and GPU resources.
+    let timer: ReturnType<typeof setTimeout>;
+    const warm = () => {
+      if ((videoRef.current?.readyState ?? 0) < 2) {
+        timer = setTimeout(warm, 200);
+        return;
+      }
+      for (const path of paths) playbackBuffers.prepare(path);
+    };
+    timer = setTimeout(warm, 400);
+    return () => clearTimeout(timer);
+  }, [activePlaylistFiles, diagnosticLog, filePath, playbackBufferCount, playbackBufferBudgetMb, playbackBuffers, playlistPage, videoRef]);
 
-  const clearWarmVideos = useCallback(() => {
-    for (const entry of warmVideosRef.current.values()) {
-      entry.video.removeAttribute('src');
-      entry.video.load();
-      entry.promise.then((result) => {
-        if (!entry.claimed && result.token) return releasePlaybackStream(result.token);
-        return undefined;
-      }).catch(console.warn);
-    }
-    warmVideosRef.current.clear();
-  }, []);
+  useEffect(() => {
+    const timer = setInterval(() => playbackBuffers.trim(), 1000);
+    return () => clearInterval(timer);
+  }, [playbackBuffers]);
 
+  const clearWarmVideos = useCallback(() => playbackBuffers.clear(), [playbackBuffers]);
   useEffect(() => clearWarmVideos, [clearWarmVideos]);
 
   const showFullscreenUiTemporarily = useCallback(() => {
@@ -1197,13 +1180,7 @@ function App() {
         if (typeof filename === 'string') {
           const changedPath = pathJoin(dir, filename);
           ffprobeMetaCacheRef.current.delete(changedPath);
-          const warm = warmVideosRef.current.get(changedPath);
-          if (warm != null && !warm.claimed) {
-            warmVideosRef.current.delete(changedPath);
-            warm.video.removeAttribute('src');
-            warm.video.load();
-            warm.promise.then((source) => source.token != null ? releasePlaybackStream(source.token) : undefined).catch(console.warn);
-          }
+          playbackBuffers.invalidate(changedPath);
         }
         scheduleScan('filesystem-change');
       });
@@ -1231,7 +1208,7 @@ function App() {
       window.removeEventListener('focus', handleFocus);
       currentWindow.off('focus', handleFocus);
     };
-  }, [diagnosticLog, folderPlaylistDirectory, scanFolderPlaylist]);
+  }, [diagnosticLog, folderPlaylistDirectory, playbackBuffers, scanFolderPlaylist]);
   const [hoveringTime, setHoveringTime] = useState<number>();
 
   const displayTime = (hoveringTime != null && isFileOpened && !playing ? hoveringTime : relevantTime) + startTimeOffset;
@@ -1777,6 +1754,7 @@ function App() {
       const frames = extractJpegsFromBuffer(stdout);
       setCodDeathScanStatus(t('COD Assist: OCR scanning {{fileName}}', { fileName: scanFileName }));
       let audioCues: number[] = [];
+      const { createWorker, PSM } = await import('tesseract.js');
       const ocrWorker = await createWorker('eng');
       await ocrWorker.setParameters({
         tessedit_pageseg_mode: PSM.SPARSE_TEXT,
@@ -2021,6 +1999,7 @@ function App() {
   useEffect(() => {
     let cancelled = false;
     let preparedSource: PreparedPlaybackSource | undefined;
+    let claimedEntry: BufferedPlayer | undefined;
 
     setPlaybackCopy(undefined);
     setDirectPlaybackPath(undefined);
@@ -2036,21 +2015,17 @@ function App() {
     (async () => {
       try {
         const cacheStartedAt = performance.now();
-        const warm = warmVideosRef.current.get(filePath);
-        if (warm) {
-          warm.claimed = true;
-          warmVideosRef.current.delete(filePath);
-          diagnosticLog('preload.hit', { path: filePath, readyState: warm.video.readyState });
-        }
-        const streamResult = await (warm?.promise ?? createPlaybackStream(filePath));
+        claimedEntry = playbackBuffers.take(filePath);
+        const streamResult = await claimedEntry.promise;
         if (streamResult.url != null && streamResult.token != null) {
-          preparedSource = { sourcePath: filePath, uri: streamResult.url, streamToken: streamResult.token };
-          if (warm && !warm.video.error && warm.video.getAttribute('src') === streamResult.url) {
-            preparedSource.video = warm.video;
-            diagnosticLog('preload.playerAdopted', { path: filePath, readyState: warm.video.readyState });
+          preparedSource = { sourcePath: filePath, uri: streamResult.url, streamToken: streamResult.token, bufferEntry: claimedEntry };
+          if (!claimedEntry.video.error && claimedEntry.video.getAttribute('src') === streamResult.url) {
+            preparedSource.video = claimedEntry.video;
+            diagnosticLog('preload.playerAdopted', { path: filePath, readyState: claimedEntry.video.readyState });
           }
           diagnosticLog('playbackStream.success', { durationMs: Math.round(performance.now() - cacheStartedAt) });
         } else if (enablePlaybackCopyFallback) {
+          playbackBuffers.release(claimedEntry);
           const tempDir = pathJoin(electronRemote.app.getPath('temp'), 'LosslessCut-ZKP-playback-cache');
           await mkdir(tempDir, { recursive: true });
           const playbackCachePath = pathJoin(tempDir, `${Date.now()}-${Math.random().toString(36).slice(2)}${extname(filePath)}`);
@@ -2058,19 +2033,22 @@ function App() {
           preparedSource = { sourcePath: filePath, path: playbackCachePath, uri: pathToFileURL(playbackCachePath).href };
           diagnosticLog('playbackCache.copyFallback.success', { durationMs: Math.round(performance.now() - cacheStartedAt) });
         } else {
+          playbackBuffers.release(claimedEntry);
           diagnosticLog('playbackStream.unavailable', { errorCode: streamResult.errorCode, message: streamResult.errorMessage });
           if (!cancelled) setDirectPlaybackPath(filePath);
           return;
         }
 
         if (cancelled) {
-          if (preparedSource.streamToken != null) await releasePlaybackStream(preparedSource.streamToken);
+          if (preparedSource.bufferEntry != null) playbackBuffers.release(preparedSource.bufferEntry);
+          else if (preparedSource.streamToken != null) await releasePlaybackStream(preparedSource.streamToken);
           else if (preparedSource.path != null) await rm(preparedSource.path, { force: true });
           return;
         }
 
         setPlaybackCopy(preparedSource);
       } catch (err) {
+        if (claimedEntry != null) playbackBuffers.release(claimedEntry);
         console.error('Failed to prepare movable playback', err);
         diagnosticLog('playbackCache.error', { message: err instanceof Error ? err.message : String(err) });
         if (!cancelled) {
@@ -2090,13 +2068,15 @@ function App() {
       playbackCopyRestoreRef.current = undefined;
       setPlaybackCopyCover(undefined);
       if (playbackCopyCoverTimerRef.current != null) clearTimeout(playbackCopyCoverTimerRef.current);
-      if (preparedSource?.streamToken != null) {
+      if (preparedSource?.bufferEntry != null) {
+        playbackBuffers.release(preparedSource.bufferEntry);
+      } else if (preparedSource?.streamToken != null) {
         void releasePlaybackStream(preparedSource.streamToken).catch((err) => console.error('Failed to close playback stream', err));
       } else if (preparedSource?.path != null) {
         void rm(preparedSource.path, { force: true }).catch((err) => console.error('Failed to remove temporary playback copy', err));
       }
     };
-  }, [commandedTimeRef, diagnosticLog, enablePlaybackCopyFallback, filePath, playbackRateRef, playingRef, videoRef]);
+  }, [commandedTimeRef, diagnosticLog, enablePlaybackCopyFallback, filePath, playbackBuffers, playbackRateRef, playingRef, videoRef]);
 
   const beginVideoTransition = useCallback((targetPath: string) => {
     const video = videoRef.current;
@@ -3058,7 +3038,9 @@ function App() {
       timing.last = now;
     };
     setWorking({ text: i18n.t('Loading file') });
+    let committed = false;
     try {
+      playbackBuffers.reserve(fp);
       // Need to check if file is actually readable
       const pathReadAccessErrorCode = await getPathReadAccessError(fp);
       if (pathReadAccessErrorCode != null) {
@@ -3120,6 +3102,7 @@ function App() {
 
       // BEGIN STATE UPDATES:
 
+      playbackBuffers.setTargets(getBufferTargets(activePlaylistFiles, fp, playbackBufferCount));
       const preserveTransitionCover = currentFilePathRef.current != null && currentFilePathRef.current !== fp && beginVideoTransition(fp);
       resetState({ preserveTransitionCover });
       clearSegColorCounter();
@@ -3183,6 +3166,7 @@ function App() {
       configStore.set('lastOpenedDirectoryPath', dirname(fp));
       lastOpenedPathRef.current = fp;
       autoPlayNextFileRef.current = true;
+      committed = true;
       setFilePath(fp);
       diagnosticLog('loadMedia.success', { path: fp });
       logStage('state-committed');
@@ -3192,9 +3176,10 @@ function App() {
       resetState();
       throw err;
     } finally {
+      if (!committed) playbackBuffers.cancelReservation(fp);
       setWorking(undefined);
     }
-  }, [storeProjectInWorkingDir, diagnosticLog, getCachedFfprobeMeta, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, beginVideoTransition, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoad, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
+  }, [activePlaylistFiles, playbackBufferCount, playbackBuffers, storeProjectInWorkingDir, diagnosticLog, getCachedFfprobeMeta, setWorking, loadEdlFile, getEdlFilePath, enableImportChapters, ensureAccessToSourceDir, loadCutSegments, autoLoadTimecode, enableNativeHevc, ensureWritableOutDir, customOutDir, beginVideoTransition, resetState, clearSegColorCounter, setCopyStreamIdsForPath, setDetectedFileFormat, outFormatLocked, setUsingDummyVideo, setPreviewFilePath, html5ifyAndLoad, html5ifyAndLoadWithPreferences, setFileFormat, showNotification, showPreviewFileLoadedMessage, showNotNativelySupportedMessage]);
 
   const refreshExternalFileAvailability = useCallback(async ({ handleCurrentFile = false }: { handleCurrentFile?: boolean } = {}) => {
     if (refreshingExternalFileAvailabilityRef.current) return;
@@ -4672,6 +4657,7 @@ function App() {
                       muted={playbackVolume === 0 || compatPlayerEnabled}
                       videoRef={videoRef}
                       prepared={usingPreviewFile ? undefined : currentPlaybackSource?.video}
+                      onRelease={releasePreparedVideo}
                       volume={playbackVolume}
                       rate={playbackRate}
                       style={{

@@ -84,6 +84,19 @@ try {
   page.on('pageerror', (error) => errors.push(error.stack ?? error.message));
   const wait = (fn, arg) => page.waitForFunction(fn, arg, { polling: 25, timeout: 45000 });
   await wait(() => document.querySelector('[data-testid="main-video"]')?.readyState >= 2);
+  await page.getByTestId('main-video').evaluate((video) => { const player = video; player.dataset.bufferIdentity = 'settings-active'; });
+  await action('toggleSettings');
+  const advanced = page.getByText('Show advanced settings', { exact: true }).locator('xpath=ancestor::tr').getByRole('switch');
+  if (await advanced.getAttribute('aria-checked') !== 'true') await advanced.dispatchEvent('click');
+  const bufferCount = page.getByText('Background video players', { exact: true }).locator('xpath=ancestor::tr').getByRole('combobox');
+  const bufferBudget = page.getByText('Background buffer budget (estimated)', { exact: true }).locator('xpath=ancestor::tr').getByRole('combobox');
+  check('Old settings receive safe background-buffer defaults', await bufferCount.inputValue() === '3' && await bufferBudget.inputValue() === '256');
+  await bufferCount.selectOption('0');
+  await page.waitForTimeout(200);
+  check('Disabling background buffering leaves the active player intact', await page.getByTestId('main-video').evaluate((video) => video.dataset.bufferIdentity === 'settings-active' && video.readyState >= 2 && !video.error));
+  await bufferCount.selectOption('3');
+  await bufferBudget.selectOption('128');
+  await action('toggleSettings');
   await action('pause');
   const red = page.locator('[data-cod-marker="death"]');
   const gold = page.locator('[data-cod-marker="finalKillcam"]');
@@ -167,6 +180,9 @@ try {
   await app?.close();
 }
 const saved = JSON.parse(await readFile(join(config, 'config.json'), 'utf8'));
+const bufferSettingsPersisted = saved.playbackBufferCount === 3 && saved.playbackBufferBudgetMb === 128;
+assertions.push({ name: 'Background buffer settings persist after closing', passed: bufferSettingsPersisted });
+if (!bufferSettingsPersisted) failure ??= 'Background buffer settings did not persist';
 const report = { passed: failure == null, run, assertions, errors, failure, persistedMarkers: saved.codDeathMarkersByFile, settings: { loopCurrentSegment: saved.loopCurrentSegment, ffmpegHwaccel: saved.ffmpegHwaccel } };
 await writeFile(join(run, 'result.json'), JSON.stringify(report, null, 2));
 console.log(JSON.stringify({ passed: report.passed, report: join(run, 'result.json'), assertions, failure }, null, 2));

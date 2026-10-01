@@ -37,7 +37,7 @@ This branch includes the full newer local source checkpoint, not just the 11 com
 
 ## Playback Protection
 
-- Next two available players warm in the active folder/batch order and are adopted instead of loading their source twice.
+- Nearby players warm in the active folder/batch order and are adopted instead of loading their source twice. The October 1 follow-up also retains previous players within the configured buffer budget.
 - Original Windows share-friendly range streaming stays in place. It does not require copying an entire recording or holding the whole file in RAM.
 - Folder watchers now follow the directory rather than the temporary empty `filePath` during a switch. The playlist remains available when its playing source is moved.
 - Metadata caching is bounded; filesystem changes invalidate cached metadata and unclaimed prepared players.
@@ -113,3 +113,34 @@ These small, sequential samples were taken on a memory-constrained live machine,
 - GPU encoding was not introduced or benchmarked.
 - Whole-repo lint/peer-warning cleanup and cold/native-file performance remain follow-ups.
 - The build is unsigned and may receive a SmartScreen warning. It is a test candidate, not an installed replacement.
+
+## October 1: Bounded Reusable Native Players
+
+- Foreground native-stream preparation starts during access/metadata checks, before project loading finishes. Failed/cancelled loads release their reservations.
+- Leaving a native player can park it rather than destroy its source. Reopening a nearby file reuses its element/stream when it remains within budget.
+- Fixed a stale layout-effect update that could clear or replace the source of an already-detached, parked player. Both source and style updates now require the element to be the current active player.
+- Background priorities are next, previous, second-next, then earlier files when slots remain. Missing files are skipped; folder and custom batch ordering stay independent.
+- Foreground decoding gets priority before additional background players start. Settings > Show advanced settings exposes Background video players (Off/1/2/3) and Background buffer budget (estimated, 64-1024 MB).
+- Defaults are three background slots and a 256 MB estimated idle-buffer budget. Encoded buffered ranges and decoder surfaces are estimated, not measured total Chromium RAM. Large/long-played clips may be evicted; this is not a guarantee that three complete recordings fit in RAM.
+- Changing limits does not restart the playing video. Source moves invalidate future reuse without closing its active share-friendly stream.
+- COD OCR is imported when a scan starts rather than on initial renderer startup. OCR algorithms and worker behavior are unchanged; detailed accuracy remains deferred.
+
+Validation: TypeScript and all 115 unit tests pass. Scoped new-helper/test ESLint passes; whole-repo lint remains the previously documented baseline. Hidden native tests verify original-element reuse on return, batch ordering, speed/seek, moved-source playback, retained playlists, and no playback failure toast. All 23 broader runtime assertions pass, including settings defaults/off/persistence, segment looping, COD markers, exports, and HTTP safeguards. Six assisted-HEVC checks pass, including software fallback. Rendered controls pass 800/1280/1920-pixel checks and Play click tests. Browser plugin not available; isolated hidden Playwright Electron used, with no desktop Computer Use.
+
+Two sequential before/after comparisons used three owned full-length 1.92 GB H.264/four-track copies on D: and the same settings. Builds/compiler jobs did not run during these final comparisons. The live computer and OS file cache were not controlled.
+
+| Measurement | Previous Integration | Buffer Follow-Up |
+| --- | ---: | ---: |
+| Median decoded-ready switch, 12 samples each | 789 ms | 400 ms |
+| Mean decoded-ready switch, 12 samples each | 1,128 ms | 996 ms |
+| Forward-switch range, 8 samples each | 246-873 ms | 191-6,473 ms |
+| Return-to-first-file range, 4 samples each | 1,066-4,523 ms | 418-1,277 ms |
+| Fresh-profile startup, 2 runs each | 2,919 / 48,732 ms | 3,980 / 77,962 ms |
+| Whole-app working set after each run | 1,215,812 / 1,276,500 KiB | 1,271,024 / 1,328,236 KiB |
+| False playback toasts / uncaught exceptions | 0 / 0 | 0 / 0 |
+
+The lower median and return-file latencies are observed improvements, not a universal performance guarantee. One follow-up forward switch took 6.47 seconds while its preload was incomplete. Startup has no demonstrated consistent improvement. That slow run logged 4.3 seconds in source-access checks and 7.9 seconds in metadata reading, so substantial I/O waiting remains. More controlled cold-loading/storage tracing is still needed before declaring the entire loading problem solved. Cache retention trades some working-set memory for reuse; the estimated budget is not a whole-app memory cap.
+
+Final comparison reports: `temp/llc-playback-benchmark-8JGcyP`, `temp/llc-playback-benchmark-puzUfy` (before), `temp/llc-playback-benchmark-djlkz1`, `temp/llc-playback-benchmark-s8sepm` (after). The earlier `JnaZyX` timing run overlapped lint startup and is excluded; `Io6L1v` predates the stale-layout fix and is also excluded.
+
+Runtime reports: `temp/LosslessCut-ZKP-headless-diagnostics/report-2026-10-01T14-24-16-477Z.json`, `temp/llc-integration-smoke-cLc5qW/result.json`, `temp/llc-assisted-smoke-QM1VZf/result.json`, and `reports/transport-layout.json`. The earlier native test failed only its renamed diagnostic-event assertion; it was corrected and rerun with stronger reuse checks.

@@ -189,7 +189,7 @@ async function run() {
     const batchLog = await readLogWithRetry(join(userDataPath, 'app.log'));
     const batchQueues = [...batchLog.matchAll(/event: 'preload.queue',[\s\S]*?\n\}/g)].map((match) => match[0]).filter((entry) => entry.includes("mode: 'batch'"));
     const batchQueue = batchQueues.at(-1) ?? '';
-    recordAssertion('Batch preloads follow custom A,C,B order', batchQueue.indexOf('diagnostic-c.mp4') >= 0 && batchQueue.indexOf('diagnostic-c.mp4') < batchQueue.indexOf('diagnostic-b.mp4'), { batchQueue });
+    recordAssertion('Batch preloads follow custom A,C,B order', batchQueue.includes('diagnostic-c.mp4') && batchQueue.indexOf('diagnostic-c.mp4') < batchQueue.indexOf('diagnostic-b.mp4'), { batchQueue });
     await page.getByRole('button', { name: /^Folder playlist/ }).dispatchEvent('click');
     await waitForFunction(() => document.querySelectorAll('[data-folder-row="true"]').length === 3);
 
@@ -211,6 +211,7 @@ async function run() {
     const speedEnd = await mainVideo.evaluate((video) => video.currentTime);
     recordAssertion('Changing speed keeps playback running', speedEnd > speedStart + 0.7, { playbackRate: 2, speedStart, speedEnd });
 
+    await mainVideo.evaluate((video) => { const player = video; player.dataset.bufferIdentity = 'original-A'; });
     const switchStartedAt = performance.now();
     const transitionCover = page.getByTestId('video-transition-cover');
     const captureCountBeforeSwitch = Number(await transitionCover.getAttribute('data-capture-count'));
@@ -242,10 +243,23 @@ async function run() {
 
     await page.getByTestId('playback-speed').click({ button: 'right', force: true });
     await page.locator('[data-playback-rate="1.5"]').click({ force: true });
-    await mainVideo.evaluate((video) => { video.currentTime = 1; });
+    await mainVideo.evaluate((video) => { const player = video; player.currentTime = 1; });
     await page.waitForTimeout(600);
     const adoptedPlayback = await mainVideo.evaluate((video) => ({ rate: video.playbackRate, time: video.currentTime, paused: video.paused }));
     recordAssertion('Adopted player supports speed changes and seeking', adoptedPlayback.rate === 1.5 && !adoptedPlayback.paused && adoptedPlayback.time > 1.2, adoptedPlayback);
+
+    await page.locator('[data-folder-row="true"]').filter({ hasText: basename(clipA) }).locator('[role="button"]').first().dispatchEvent('click');
+    await waitForFunction((name) => {
+      const video = document.querySelector('[data-testid="main-video"]');
+      return document.title.includes(name) && video?.readyState >= 2 && video.dataset.bufferIdentity === 'original-A';
+    }, basename(clipA));
+    recordAssertion('Going back reuses the original video element', true);
+    await clipBRow.locator('[role="button"]').first().dispatchEvent('click');
+    await waitForFunction((name) => {
+      const video = document.querySelector('[data-testid="main-video"]');
+      return document.title.includes(name) && video?.readyState >= 2 && !video.paused && video.playbackRate === 1.5;
+    }, basename(clipB));
+    recordAssertion('Repeated switches preserve speed and autoplay', true);
 
     const beforeMoveTime = await mainVideo.evaluate((video) => video.currentTime);
     await rename(clipB, join(movedDir, basename(clipB)));

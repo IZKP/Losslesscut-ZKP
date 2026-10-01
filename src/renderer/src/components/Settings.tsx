@@ -76,7 +76,7 @@ function Settings({
 }) {
   const { t } = useTranslation();
 
-  const { customOutDir, changeOutDir, keyframeCut, toggleKeyframeCut, timecodeFormat, setTimecodeFormat, invertCutSegments, setInvertCutSegments, askBeforeClose, setAskBeforeClose, enableImportChapters, setEnableImportChapters, enableAskForFileOpenAction, setEnableAskForFileOpenAction, autoPlayNextFolderPlaylistFile, setAutoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, setAutoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, setEnablePlaybackCopyFallback, autoSaveProjectFile, setAutoSaveProjectFile, invertTimelineScroll, setInvertTimelineScroll, language, setLanguage, hideNotifications, setHideNotifications, hideOsNotifications, setHideOsNotifications, autoLoadTimecode, setAutoLoadTimecode, enableAutoHtml5ify, setEnableAutoHtml5ify, customFfPath, setCustomFfPath, storeProjectInWorkingDir, mouseWheelZoomModifierKey, setMouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, setMouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, setMouseWheelKeyframeSeekModifierKey, segmentMouseModifierKey, setSegmentMouseModifierKey, captureFrameMethod, setCaptureFrameMethod, captureFrameQuality, setCaptureFrameQuality, captureFrameFileNameFormat, setCaptureFrameFileNameFormat, enableNativeHevc, setEnableNativeHevc, ffmpegHwaccel, setFfmpegHwaccel, enableUpdateCheck, setEnableUpdateCheck, allowMultipleInstances, setAllowMultipleInstances, preferStrongColors, setPreferStrongColors, treatInputFileModifiedTimeAsStart, setTreatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, setTreatOutputFileModifiedTimeAsStart, exportConfirmEnabled, toggleExportConfirmEnabled, storeWindowBounds, setStoreWindowBounds, reducedMotion, setReducedMotion } = useUserSettings();
+  const { customOutDir, changeOutDir, keyframeCut, toggleKeyframeCut, timecodeFormat, setTimecodeFormat, invertCutSegments, setInvertCutSegments, askBeforeClose, setAskBeforeClose, enableImportChapters, setEnableImportChapters, enableAskForFileOpenAction, setEnableAskForFileOpenAction, autoPlayNextFolderPlaylistFile, setAutoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, setAutoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, setEnablePlaybackCopyFallback, playbackBufferCount, setPlaybackBufferCount, playbackBufferBudgetMb, setPlaybackBufferBudgetMb, autoSaveProjectFile, setAutoSaveProjectFile, invertTimelineScroll, setInvertTimelineScroll, language, setLanguage, hideNotifications, setHideNotifications, hideOsNotifications, setHideOsNotifications, autoLoadTimecode, setAutoLoadTimecode, enableAutoHtml5ify, setEnableAutoHtml5ify, customFfPath, setCustomFfPath, storeProjectInWorkingDir, mouseWheelZoomModifierKey, setMouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, setMouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, setMouseWheelKeyframeSeekModifierKey, segmentMouseModifierKey, setSegmentMouseModifierKey, captureFrameMethod, setCaptureFrameMethod, captureFrameQuality, setCaptureFrameQuality, captureFrameFileNameFormat, setCaptureFrameFileNameFormat, enableNativeHevc, setEnableNativeHevc, ffmpegHwaccel, setFfmpegHwaccel, enableUpdateCheck, setEnableUpdateCheck, allowMultipleInstances, setAllowMultipleInstances, preferStrongColors, setPreferStrongColors, treatInputFileModifiedTimeAsStart, setTreatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, setTreatOutputFileModifiedTimeAsStart, exportConfirmEnabled, toggleExportConfirmEnabled, storeWindowBounds, setStoreWindowBounds, reducedMotion, setReducedMotion } = useUserSettings();
 
   const onLangChange = useCallback<ChangeEventHandler<HTMLSelectElement>>((e) => {
     const { value } = e.target;
@@ -173,6 +173,28 @@ function Settings({
             <Switch checked={autoAdvanceOnCurrentFileRemoved} onCheckedChange={setAutoAdvanceOnCurrentFileRemoved} />
           </td>
         </Row>
+
+        {showAdvancedSettings && (
+          <>
+            <Row>
+              <KeyCell>{t('Background video players')}</KeyCell>
+              <td>
+                <Select value={playbackBufferCount} onChange={(event) => setPlaybackBufferCount(Number(event.target.value))}>
+                  <option value={0}>{t('Off')}</option>
+                  {[1, 2, 3].map((count) => <option key={count} value={count}>{count}</option>)}
+                </Select>
+              </td>
+            </Row>
+            <Row>
+              <KeyCell>{t('Background buffer budget (estimated)')}</KeyCell>
+              <td>
+                <Select value={playbackBufferBudgetMb} onChange={(event) => setPlaybackBufferBudgetMb(Number(event.target.value))}>
+                  {[64, 128, 256, 512, 1024].map((budget) => <option key={budget} value={budget}>{budget} MB</option>)}
+                </Select>
+              </td>
+            </Row>
+          </>
+        )}
 
         {showAdvancedSettings && (
           <Row>
