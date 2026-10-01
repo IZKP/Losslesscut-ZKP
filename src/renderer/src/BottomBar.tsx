@@ -26,7 +26,7 @@ import { isExactDurationMatch } from './util/duration';
 import useUserSettings from './hooks/useUserSettings';
 import useActionTitle from './hooks/useActionTitle';
 import { askForPlaybackRate, checkAppPath } from './dialogs';
-import type { FormatTimecode, GetFrameCount, ParseTimecode, PlaybackMode, SegmentColorIndex, SegmentToExport, StateSegment } from './types';
+import type { FormatTimecode, ParseTimecode, PlaybackMode, SegmentColorIndex, SegmentToExport, StateSegment } from './types';
 import type { WaveformMode } from '../../common/types';
 import type { Frame } from './ffmpeg';
 import mainApi from './mainApi';
@@ -35,16 +35,6 @@ import mainApi from './mainApi';
 const zoomOptions = Array.from({ length: 13 }).fill(undefined).map((_unused, z) => 2 ** z);
 
 const leftRightWidth = 100;
-
-const timeWrapperStyle: CSSProperties = {
-  display: 'flex',
-  justifyContent: 'center',
-  alignItems: 'center',
-  position: 'absolute',
-  inset: 0,
-  marginLeft: '1.5em',
-  pointerEvents: 'none',
-};
 
 // eslint-disable-next-line react/display-name
 const InvertCutModeButton = memo(({ invertCutSegments, setInvertCutSegments }: { invertCutSegments: boolean, setInvertCutSegments: Dispatch<SetStateAction<boolean>> }) => {
@@ -272,7 +262,7 @@ function BottomBar({
   toggleShowThumbnails, toggleWaveformMode, waveformMode, showThumbnails,
   outputPlaybackRate, setOutputPlaybackRate,
   formatTimecode, parseTimecode, playbackRate, setPlaybackRate,
-  currentFrame, playbackMode, displayTime, fileDurationNonZero, getFrameCount,
+  currentFrame, playbackMode,
   onFindCodDeaths, codDeathMarkersCount, codFinalKillcamMarkersCount, codDeathMarkersVisible, codDeathMarkerRemoveMode, codDeathScanRunning, codDeathScanQueueCount,
   onToggleCodDeathMarkersVisible, onToggleCodDeathMarkerRemoveMode, onClearCodDeathMarkers,
 }: {
@@ -336,14 +326,9 @@ function BottomBar({
   onToggleCodDeathMarkersVisible: () => void,
   onToggleCodDeathMarkerRemoveMode: () => void,
   onClearCodDeathMarkers: () => void,
-  displayTime: number,
-  fileDurationNonZero: number,
-  getFrameCount: GetFrameCount,
 }) {
   const { t } = useTranslation();
   const { getSegColor } = useSegColors();
-
-  const isZoomed = zoom > 1;
 
   const playStyle = useMemo<CSSProperties>(() => ({
     paddingLeft: playing ? 0 : '.1em',
@@ -547,11 +532,9 @@ function BottomBar({
 
   const currentCutSegOrDefault = useMemo(() => currentCutSeg ?? { segColorIndex: 0 }, [currentCutSeg]);
 
-  const displayTimeFrameCount = useMemo(() => getFrameCount(displayTime), [displayTime, getFrameCount]);
-
   return (
     <>
-      <div className="no-user-select" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', opacity: isFileOpened ? 1 : 0.5 }}>
+      <div data-testid="transport-controls" className="no-user-select" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', opacity: isFileOpened ? 1 : 0.5 }}>
         <div style={{ display: 'flex', alignItems: 'center', flexBasis: leftRightWidth }}>
           {!simpleMode && (
             <>
@@ -800,16 +783,6 @@ function BottomBar({
         )}
 
         <div style={{ flexGrow: 1 }} />
-
-        <div style={timeWrapperStyle}>
-          <div style={{ fontFamily: 'monospace', letterSpacing: '-0.08em', pointerEvents: 'auto' }}>
-            {formatTimecode({ seconds: displayTime })}
-            <span style={{ display: 'inline-block', minWidth: '3.5em', marginLeft: '.5em' }}>
-              {displayTimeFrameCount ?? 0}<span style={{ opacity: 0.5, userSelect: 'none' }}>f</span>
-              {isZoomed && <span style={{ marginLeft: '.5em' }}>{Math.round((displayTime / fileDurationNonZero) * 100)}<span style={{ opacity: 0.5, userSelect: 'none' }}>%</span></span>}
-            </span>
-          </div>
-        </div>
 
         {!simpleMode && isFileOpened && (
           <FaTrashAlt

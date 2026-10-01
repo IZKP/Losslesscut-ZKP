@@ -174,6 +174,8 @@ function Timeline({
   playerTime,
   commandedTime,
   relevantTime,
+  displayTime,
+  displayTimeFrameCount,
   zoom,
   neighbouringKeyFrames = [],
   seekAbs,
@@ -221,6 +223,8 @@ function Timeline({
   playerTime: number | undefined;
   commandedTime: number;
   relevantTime: number;
+  displayTime: number;
+  displayTimeFrameCount: number | undefined;
   zoom: number;
   neighbouringKeyFrames: Frame[];
   seekAbs: (a: number) => void;
@@ -977,6 +981,7 @@ function Timeline({
   return (
     // eslint-disable-next-line jsx-a11y/no-static-element-interactions,jsx-a11y/mouse-events-have-key-events
     <div
+      data-testid="timeline-panel"
       style={{
         position: "relative",
         borderTop: "1px solid var(--gray-7)",
@@ -988,6 +993,28 @@ function Timeline({
       // eslint-disable-next-line jsx-a11y/mouse-events-have-key-events
       onMouseOut={onMouseOut}
     >
+      <div
+        data-testid="timeline-time-readout"
+        style={{
+          position: "absolute",
+          bottom: 0,
+          left: 0,
+          right: 0,
+          height: timelineHeight,
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          pointerEvents: "none",
+          zIndex: 26,
+        }}
+      >
+        <span style={{ fontFamily: "monospace", fontSize: 13, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", padding: "0 4px", background: "var(--gray-3)", color: "var(--gray-12)", borderRadius: 3 }}>
+          {formatTimecode({ seconds: displayTime })}
+          <span style={{ marginLeft: ".5em" }}>{displayTimeFrameCount ?? 0}<span style={{ opacity: 0.5 }}>f</span></span>
+          {isZoomed && <span style={{ marginLeft: ".5em" }}>{Math.round((displayTime / fileDurationNonZero) * 100)}<span style={{ opacity: 0.5 }}>%</span></span>}
+        </span>
+      </div>
+
       {waveformEnabled && !shouldShowWaveform && (
         <div
           style={{

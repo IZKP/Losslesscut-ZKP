@@ -4961,6 +4961,8 @@ function App() {
                 pointerEvents: !screenfull.isEnabled || !screenfull.isFullscreen || fullscreenUiVisible ? 'auto' : 'none',
               }}>
                 <Timeline
+                  displayTime={displayTime}
+                  displayTimeFrameCount={getFrameCount(displayTime)}
                   shouldShowKeyframes={shouldShowKeyframes}
                   waveforms={waveforms}
                   overviewWaveform={overviewWaveform}
@@ -5072,9 +5074,6 @@ function App() {
                   onToggleCodDeathMarkersVisible={toggleCodDeathMarkersVisible}
                   onToggleCodDeathMarkerRemoveMode={toggleCodDeathMarkerRemoveMode}
                   onClearCodDeathMarkers={clearCodDeathMarkers}
-                    displayTime={displayTime}
-                    fileDurationNonZero={fileDurationNonZero}
-                    getFrameCount={getFrameCount}
                 />
               </div>
 
