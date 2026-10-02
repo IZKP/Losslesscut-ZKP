@@ -18,7 +18,7 @@ const output = join(run, 'preview');
 for (const path of [profile, config, media, output]) await mkdir(path);
 const source = join(media, 'low-resolution-hev1-with-audio.mp4');
 await exec(join(root, 'ffmpeg/win32-x64/lib/ffmpeg.exe'), ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=550:sample_rate=48000', '-t', '12', '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'pools=1:frame-threads=1:log-level=error', '-tag:v', 'hev1', '-c:a', 'aac', '-ac', '2', '-y', source], { windowsHide: true, maxBuffer: 1024 * 1024 });
-const settings = { version: 2, zkpLegacyKeyBindingsImported: true, language: 'en', simpleMode: false, allowMultipleInstances: true, autoSaveProjectFile: false, enableUpdateCheck: false, enableNativeHevc: false, enableAutoHtml5ify: true, enableAskForFileOpenAction: false, keyframesEnabled: false, playbackVolume: 0, customOutDir: output, ffmpegHwaccel: 'vdpau', hideNotifications: 'all', hideOsNotifications: 'all', loopCurrentVideo: true };
+const settings = { version: 2, zkpLegacyKeyBindingsImported: true, language: 'en', simpleMode: false, allowMultipleInstances: true, autoSaveProjectFile: false, enableUpdateCheck: false, enableNativeHevc: false, enableAutoHtml5ify: true, enableAskForFileOpenAction: false, keyframesEnabled: false, playbackVolume: 0, customOutDir: output, ffmpegHwaccel: process.env['LLC_PREVIEW_DECODER'] ?? 'vdpau', ffmpegPreviewEncoder: process.env['LLC_PREVIEW_ENCODER'] ?? 'software', hideNotifications: 'all', hideOsNotifications: 'all', loopCurrentVideo: true };
 await writeFile(join(config, 'config.json'), JSON.stringify(settings));
 let app;
 const assertions = [];
@@ -47,7 +47,8 @@ try {
   check('Assisted preview supports seek/resume at the preferred speed', afterSeek.time > 1.3 && afterSeek.rate === 2 && !afterSeek.paused, afterSeek);
   await page.screenshot({ path: join(run, 'assisted.png') });
   const log = await readFile(join(profile, 'app.log'), 'utf8');
-  check('Failed hardware decoder falls back to software', log.includes('Hardware preview decoding failed; retrying on the CPU'));
+  if (settings.ffmpegHwaccel === 'vdpau') check('Failed hardware decoder falls back to software', log.includes('Hardware preview decoding failed; retrying on the CPU'));
+  if (settings.ffmpegPreviewEncoder !== 'software') check('Selected GPU preview encoder is attempted', log.includes(settings.ffmpegPreviewEncoder === 'nvidia' ? 'h264_nvenc' : 'h264_qsv'));
   check('FFmpeg preview uses the original source, not its dummy clock', log.includes(source.replaceAll('\\', '\\\\')) || log.includes(source));
   check('No uncaught renderer errors', errors.length === 0, errors);
 } catch (error) {

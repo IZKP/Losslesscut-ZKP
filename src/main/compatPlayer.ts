@@ -10,11 +10,11 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
 
   const abort = () => abortController.abort();
 
-  async function attemptCreateProcess({ forceColorspace, ffmpegHwaccel = params.ffmpegHwaccel }: { forceColorspace?: boolean, ffmpegHwaccel?: typeof params.ffmpegHwaccel } = {}) {
+  async function attemptCreateProcess({ forceColorspace, ffmpegHwaccel = params.ffmpegHwaccel, ffmpegPreviewEncoder = params.ffmpegPreviewEncoder }: { forceColorspace?: boolean, ffmpegHwaccel?: typeof params.ffmpegHwaccel, ffmpegPreviewEncoder?: typeof params.ffmpegPreviewEncoder } = {}) {
     const { videoStreamIndex, audioStreams, seekTo } = params;
 
     logger.info('Starting preview process', { videoStreamIndex, audioStreams, seekTo });
-    const process = createMediaSourceProcess({ ...params, forceColorspace, ffmpegHwaccel });
+    const process = createMediaSourceProcess({ ...params, forceColorspace, ffmpegHwaccel, ffmpegPreviewEncoder });
 
     // eslint-disable-next-line unicorn/prefer-add-event-listener
     abortController.signal.onabort = () => {
@@ -112,11 +112,20 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
         if (abortController.signal.aborted) {
           return undefined;
         }
+        if (params.ffmpegPreviewEncoder !== 'software') {
+          logger.warn('GPU preview encoding failed; retrying with software encoding and decoding');
+          try {
+            return await attemptCreateProcess({ ffmpegHwaccel: 'none', ffmpegPreviewEncoder: 'software' });
+          } catch (softwareError) {
+            err = softwareError;
+          }
+        }
+        if (abortController.signal.aborted) return undefined;
         if (err instanceof ExecaError && /^\[swscaler[^\]]+\]\s+Unsupported input/gm.test((err as ExecaError<{ buffer: { stdout: false, stderr: true }, encoding: 'utf8' }>).stderr)) {
           logger.warn('Media source process failed due to unsupported colorspace, retrying with forced colorspace conversion');
 
           try {
-            return await attemptCreateProcess({ forceColorspace: true, ffmpegHwaccel: 'none' });
+            return await attemptCreateProcess({ forceColorspace: true, ffmpegHwaccel: 'none', ffmpegPreviewEncoder: 'software' });
           } catch (err2) {
             if (abortController.signal.aborted) {
               return undefined;

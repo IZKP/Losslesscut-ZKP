@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction, CSSProperties, ReactNode, ChangeEventHandler, DragEventHandler } from 'react';
-import { memo, useState, useMemo, useCallback } from 'react';
+import { lazy, memo, Suspense, useState, useMemo, useCallback } from 'react';
 
 import { FaImage, FaPaperclip, FaVideo, FaVideoSlash, FaFileImport, FaVolumeUp, FaVolumeMute, FaBan, FaFileExport, FaBook, FaInfoCircle, FaFilter, FaEye, FaEdit, FaTrash, FaSortNumericDown, FaSortNumericUp, FaHamburger, FaMap, FaLanguage } from 'react-icons/fa';
 import { GoFileBinary } from 'react-icons/go';
@@ -22,8 +22,9 @@ import { contentDispositionOptionsSchema, deleteDispositionValue, dispositionOpt
 import Button, { DialogButton } from './components/Button';
 import styles from './StreamsSelector.module.css';
 import Json5Dialog from './components/Json5Dialog';
-import GpsMap from './components/GpsMap';
 import Switch from './components/Switch';
+
+const GpsMap = lazy(() => import('./components/GpsMap'));
 
 
 type UpdateStreamParams = (fileId: string, streamId: number, setter: (a: StreamParams) => void) => void;
@@ -530,7 +531,7 @@ const Stream = memo(({ filePath, stream, onToggle, toggleCopyStreamIds, copyStre
                         <Trans>GPS track</Trans>
                       </Dialog.Title>
 
-                      <GpsMap filePath={filePath} streamIndex={stream.index} />
+                      <Suspense fallback={null}><GpsMap filePath={filePath} streamIndex={stream.index} /></Suspense>
                     </Dialog.Content>
                   </Dialog.Portal>
                 </Dialog.Root>

@@ -1,9 +1,14 @@
-import SyntaxHighlighter from 'react-syntax-highlighter';
-import { tomorrow as lightSyntaxStyle, tomorrowNight as darkSyntaxStyle } from 'react-syntax-highlighter/dist/esm/styles/hljs';
+import SyntaxHighlighter from 'react-syntax-highlighter/dist/esm/light';
+import type {} from 'react-syntax-highlighter';
+import javascript from 'react-syntax-highlighter/dist/esm/languages/hljs/javascript';
+import lightSyntaxStyle from 'react-syntax-highlighter/dist/esm/styles/hljs/tomorrow';
+import darkSyntaxStyle from 'react-syntax-highlighter/dist/esm/styles/hljs/tomorrow-night';
 import JSON5 from 'json5';
 
 import * as Dialog from './Dialog';
 import useUserSettings from '../hooks/useUserSettings';
+
+SyntaxHighlighter.registerLanguage('javascript', javascript);
 
 
 export default function Json5Dialog({ title, json, children }: {

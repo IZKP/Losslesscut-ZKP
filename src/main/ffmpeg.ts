@@ -15,6 +15,8 @@ import type { FFprobeFormat } from '../common/ffprobe.js';
 import isDev from './isDev.js';
 import logger from './logger.js';
 import { withSoftwareDecodeFallback } from '../common/decodeFallback.js';
+import { getPreviewEncoderArgs } from '../common/previewEncoding.js';
+import { readVideoCrop } from '../common/videoCrop.js';
 import { parseFfmpegProgressLine } from './progress.js';
 import { formatFfmpegNumber, getFixChannelLayoutFilter, getHwaccelArgs, parseFfprobeDuration } from '../common/util.js';
 import { getFfmpegJpegQuality } from './ffmpegUtil.js';
@@ -202,6 +204,7 @@ export async function runFfmpegWithProgress({ ffmpegArgs, duration, onProgress }
 export async function runFfprobe(args: readonly string[], { timeout = isDev ? 10000 : 30000, logCli = true } = {}) {
   const ffprobePath = getFfprobePath();
   if (logCli) logger.info(getFfCommandLine('ffprobe', args));
+  const started = performance.now();
   const ps = execa(ffprobePath, args, getExecaBufferOptions());
   const timer = setTimeout(() => {
     logger.warn('killing timed out ffprobe');
@@ -211,6 +214,7 @@ export async function runFfprobe(args: readonly string[], { timeout = isDev ? 10
     return await ps;
   } finally {
     clearTimeout(timer);
+    if (logCli) logger.info('ffprobe.complete', { durationMs: Math.round(performance.now() - started), source: args.includes('-i') ? args[args.indexOf('-i') + 1] : args.at(-1) });
   }
 }
 
@@ -601,7 +605,12 @@ export async function getDuration(filePath: string) {
 const enableLog = false;
 const encode = true;
 
-export function createMediaSourceProcess({ path, videoStreamIndex, audioStreams, seekTo, size, fps, rotate, forceColorspace, ffmpegHwaccel }: {
+export async function readSourceVideoCrop(path: string, streamIndex: number, codec: 'h264' | 'hevc') {
+  const result = await runFfmpegProcess(['-hide_banner', '-loglevel', 'info', '-i', path, '-map', `0:${streamIndex}`, '-c:v', 'copy', '-bsf:v', 'trace_headers', '-frames:v', '1', '-an', '-f', 'null', '-']);
+  return readVideoCrop(new TextDecoder().decode(result.stderr), codec);
+}
+
+export function createMediaSourceProcess({ path, videoStreamIndex, audioStreams, seekTo, size, fps, rotate, forceColorspace, ffmpegHwaccel, ffmpegPreviewEncoder }: {
   path: string,
   videoStreamIndex?: number | undefined,
   audioStreams: AudioStreamInfo[],
@@ -611,6 +620,7 @@ export function createMediaSourceProcess({ path, videoStreamIndex, audioStreams,
   rotate: number | undefined,
   forceColorspace?: boolean | undefined,
   ffmpegHwaccel: FfmpegHwAccel,
+  ffmpegPreviewEncoder: import('../common/types.js').PreviewVideoEncoder,
 }) {
   function getFilters() {
     const graph: string[] = [];
@@ -699,9 +709,7 @@ export function createMediaSourceProcess({ path, videoStreamIndex, audioStreams,
     return ['-filter_complex', graph.join(';')];
   }
 
-  const videoEncodeArgs = [
-    'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '10',
-  ];
+  const videoEncodeArgs = getPreviewEncoderArgs(ffmpegPreviewEncoder);
 
   // const videoEncodeArgs = ['h264_videotoolbox', '-b:v', '5M']
 

@@ -1,3 +1,4 @@
+import { getMpegAudioFormat } from '../../common/sourceFormat.js';
 import pMap from 'p-map';
 import sortBy from 'lodash/sortBy';
 import i18n from 'i18next';
@@ -19,10 +20,10 @@ import { parseFfprobeDuration } from '../../common/util';
 
 const { ffmpeg } = window.require('@electron/remote').require('./index.js');
 
-const { renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, runFfprobe, getFfmpegPath, setCustomFfPath, checkFfExists } = ffmpeg;
+const { readSourceVideoCrop, renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, runFfprobe, getFfmpegPath, setCustomFfPath, checkFfExists } = ffmpeg;
 
 
-export { renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, getFfmpegPath, setCustomFfPath };
+export { readSourceVideoCrop, renderWaveformPng, mapTimesToSegments, detectSceneChanges, captureFrames, captureFrameToFile, captureFrameToClipboard, getFfCommandLine, runFfmpegConcat, runFfmpegWithProgress, getDuration, abortFfmpegs, runFfmpeg, getFfmpegPath, setCustomFfPath };
 
 
 export class RefuseOverwriteError extends Error {
@@ -240,7 +241,7 @@ export function mapRecommendedDefaultFormat({ streams, sourceFormat }: { streams
   return { format: sourceFormat };
 }
 
-async function determineSourceFileFormat(ffprobeFormatsStr: string | undefined, filePath: string) {
+async function determineSourceFileFormat(ffprobeFormatsStr: string | undefined, filePath: string, audioCodec?: string) {
   const ffprobeFormats = (ffprobeFormatsStr || '').split(',').map((str) => str.trim()).filter(Boolean);
 
   const [firstFfprobeFormat] = ffprobeFormats;
@@ -256,9 +257,7 @@ async function determineSourceFileFormat(ffprobeFormatsStr: string | undefined, 
   if (firstFfprobeFormat === 'mp3') {
     // file-type detects it correctly
     const fileTypeResponse = await mainApi.fileTypeFromFile(filePath);
-    if (fileTypeResponse?.mime === 'audio/mpeg') {
-      return 'mp2';
-    }
+    return getMpegAudioFormat(audioCodec, fileTypeResponse?.ext);
   }
 
   if (ffprobeFormats.length === 1) {
@@ -326,8 +325,9 @@ async function determineSourceFileFormat(ffprobeFormatsStr: string | undefined, 
   }
 }
 
-export async function getDefaultOutFormat({ filePath, fileMeta: { format } }: { filePath: string, fileMeta: { format: Pick<FFprobeFormat, 'format_name'> } }) {
-  const assumedFormat = await determineSourceFileFormat(format.format_name, filePath);
+export async function getDefaultOutFormat({ filePath, fileMeta: { format, streams } }: { filePath: string, fileMeta: { format: Pick<FFprobeFormat, 'format_name'>, streams?: Pick<FFprobeStream, 'codec_type' | 'codec_name'>[] } }) {
+  const audioCodec = streams?.find((stream) => stream.codec_type === 'audio')?.codec_name;
+  const assumedFormat = await determineSourceFileFormat(format.format_name, filePath, audioCodec);
 
   return mapInputToOutputFormat(assumedFormat);
 }

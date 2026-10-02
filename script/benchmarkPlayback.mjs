@@ -32,14 +32,16 @@ const settings = {
   loopCurrentVideo: false,
   loopCurrentSegment: false,
 };
+const markerFiles = Math.min(200, Math.max(0, Number(process.env['LLC_BENCHMARK_MARKERS'] ?? 0)));
+if (markerFiles > 0) settings.codDeathMarkersByFile = Object.fromEntries(Array.from({ length: markerFiles }, (_, index) => [`C:\\marker-cache\\${index}.mp4`, { markers: [1, 2, 3], finalKillcamMarkers: [4], visible: true, updatedAt: index }]));
 await writeFile(join(config, 'config.json'), JSON.stringify(settings));
-const result = { exe, clips, generatedAt: new Date().toISOString(), cpu: cpus()[0]?.model, samples: [], errors: [], run };
+const result = { exe, clips, markerFiles, generatedAt: new Date().toISOString(), cpu: cpus()[0]?.model, samples: [], errors: [], run };
 let app;
 try {
   const start = performance.now();
   app = await electron.launch({
     executablePath: exe,
-    args: ['--diagnostic-headless', '--disable-networking', `--config-dir=${config}`, `--user-data-dir=${profile}`, `--settings-json=${JSON.stringify(settings)}`, clips[0]],
+    args: ['--diagnostic-headless', '--disable-networking', `--config-dir=${config}`, `--user-data-dir=${profile}`, `--settings-json=${JSON.stringify({ ...settings, codDeathMarkersByFile: undefined })}`, clips[0]],
     timeout: 90000,
   });
   const page = await app.firstWindow({ timeout: 60000 });
@@ -48,7 +50,7 @@ try {
     const video = document.querySelector('[data-testid="main-video"]');
     if (!video || video.readyState < 2 || video.videoWidth <= 0 || !document.title.includes(name)) return false;
     try { return decodeURIComponent(new URL(video.currentSrc).pathname).endsWith(name); } catch { return false; }
-  }, basename(path), { polling: 25, timeout: 45000 });
+  }, basename(path), { polling: 25, timeout: 120000 });
   await waitReady(clips[0]);
   result.coldStartupReadyMs = Math.round(performance.now() - start);
   await page.waitForFunction(() => document.querySelectorAll('[data-folder-row="true"]').length >= 2, undefined, { polling: 50 });

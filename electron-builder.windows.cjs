@@ -8,7 +8,7 @@ module.exports = {
   ...build,
   productName: 'LosslessCut ZKP Upstream Test',
   appId: 'com.zkp.losslesscut.upstreamtest',
-  extraMetadata: { productName: 'LosslessCut ZKP Upstream Test', version: '3.69.0-zkp.upstream-test.1' },
+  extraMetadata: { productName: 'LosslessCut ZKP Upstream Test', version: '3.69.0-zkp.upstream-test.2' },
   appx: { ...build.appx, applicationId: 'LosslessCutZKPUpstreamTest', identityName: 'zkp.losslesscut.zkp.upstreamtest' },
   directories: { ...build.directories, output: '../windows-test-build' },
 };

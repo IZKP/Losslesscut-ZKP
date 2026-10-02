@@ -24,6 +24,8 @@ import { installExtension, REACT_DEVELOPER_TOOLS } from 'electron-devtools-insta
 
 import { isIntegrationTestBuild } from './testProfile.js';
 import { appEventSchema, createAppEventBus, type AppEvent } from './appEvents.js';
+import { readCodMarkers, updateCodMarkers } from './codMarkerStore.js';
+import { createFileRangeBody } from './playbackRange.js';
 
 import logger, { logFilePath } from './logger.js';
 import menu from './menu.js';
@@ -57,6 +59,11 @@ interface ActivePlaybackStream {
 }
 
 const activePlaybackStreams = new Map<string, ActivePlaybackStream>();
+const codMarkerDataSchema = z.object({
+  markers: z.array(z.number().finite().nonnegative()).max(10000),
+  finalKillcamMarkers: z.array(z.number().finite().nonnegative()).max(10000),
+  visible: z.boolean(),
+});
 
 electronUnhandled({ showDialog: !process.argv.includes('--diagnostic-headless'), logger: (err) => logger.error('electron-unhandled', err) });
 
@@ -148,10 +155,13 @@ const parseByteRange = (rangeHeader: string | null, size: number) => {
 };
 
 const createPlaybackStream = async (sourcePath: string) => {
+  const started = performance.now();
   const handle = await open(sourcePath, 'r');
   try {
     const fileStat = await handle.stat();
     if (!fileStat.isFile()) throw new Error('Playback source is not a regular file');
+    const durationMs = Math.round(performance.now() - started);
+    if (diagnosticHeadless || durationMs >= 250) logger.info('playback.open', { path: sourcePath, durationMs, size: fileStat.size });
     const token = randomUUID();
     activePlaybackStreams.set(token, {
       handle,
@@ -208,27 +218,10 @@ const handlePlaybackStreamRequest = (request: Request) => {
   if (range.partial) headers.set('Content-Range', `bytes ${range.start}-${range.end}/${entry.size}`);
   if (request.method === 'HEAD') return new Response(null, { status: range.partial ? 206 : 200, headers });
 
-  let position = range.start;
-  const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (position > range.end) {
-        controller.close();
-        return;
-      }
-
-      const length = Math.min(1024 * 1024, range.end - position + 1);
-      const buffer = Buffer.allocUnsafe(length);
-      try {
-        const { bytesRead } = await entry.handle.read(buffer, 0, length, position);
-        if (bytesRead === 0) {
-          controller.close();
-          return;
-        }
-        position += bytesRead;
-        controller.enqueue(buffer.subarray(0, bytesRead));
-      } catch (err) {
-        controller.error(err);
-      }
+  const body = createFileRangeBody({
+    handle: entry.handle, start: range.start, end: range.end, signal: request.signal,
+    onComplete: (metrics) => {
+      if (diagnosticHeadless || metrics.maxReadMs >= 250) logger.info('playback.range', { path: entry.sourcePath, start: range.start, end: range.end, ...metrics });
     },
   });
   return new Response(body, { status: range.partial ? 206 : 200, headers });
@@ -348,6 +341,8 @@ function createWindow() {
   if (savedBounds.isMaximized) mainWindow.maximize();
 
   remote.enable(mainWindow.webContents);
+  logger.info('startup.phase', { phase: 'window-created', processUptimeMs: Math.round(process.uptime() * 1000) });
+  mainWindow.webContents.once('did-finish-load', () => logger.info('startup.phase', { phase: 'renderer-loaded', processUptimeMs: Math.round(process.uptime() * 1000) }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (url !== mainWindow?.webContents.getURL()) event.preventDefault();
   });
@@ -481,9 +476,11 @@ const readyPromise = app.whenReady();
 
 async function init() {
   try {
+    logger.info('startup.phase', { phase: 'modules-ready', processUptimeMs: Math.round(process.uptime() * 1000), rss: process.memoryUsage().rss });
     logger.info('LosslessCut version', app.getVersion(), { isDev });
     await configStore.init({ customConfigDir: argv['configDir'] });
     logger.info('Initialized config store');
+    logger.info('startup.phase', { phase: 'config-ready', processUptimeMs: Math.round(process.uptime() * 1000) });
 
     const allowMultipleInstances = configStore.get('allowMultipleInstances');
     const language = configStore.get('language');
@@ -585,6 +582,21 @@ async function init() {
       if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return false;
       if (typeof token !== 'string') return false;
       return releasePlaybackStream(token);
+    });
+
+    ipcMain.handle('readCodMarkers', (event, sourcePath: unknown) => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid marker request sender');
+      const path = z.string().min(1).max(32768).parse(sourcePath);
+      return readCodMarkers(configStore.get('codDeathMarkersByFile'), path);
+    });
+
+    ipcMain.handle('saveCodMarkers', (event, sourcePath: unknown, value: unknown) => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid marker request sender');
+      const path = z.string().min(1).max(32768).parse(sourcePath);
+      const data = codMarkerDataSchema.parse(value);
+      const updated = updateCodMarkers({ store: configStore.get('codDeathMarkersByFile'), path, data });
+      if (updated != null) configStore.set('codDeathMarkersByFile', updated);
+      return updated != null;
     });
 
     ipcMain.handle('appendDiagnosticLog', (_e, entry) => {

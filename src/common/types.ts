@@ -7,7 +7,15 @@ export interface KeyBinding {
   action: KeyboardAction,
 }
 
-export type FfmpegHwAccel = 'none' | 'auto' | 'vdpau' | 'dxva2' | 'd3d11va' | 'vaapi' | 'qsv' | 'videotoolbox';
+export type FfmpegHwAccel = 'none' | 'auto' | 'cuda' | 'vdpau' | 'dxva2' | 'd3d11va' | 'vaapi' | 'qsv' | 'videotoolbox';
+
+export type PreviewVideoEncoder = 'software' | 'nvidia' | 'intel';
+
+export interface CodMarkerData {
+  markers: number[],
+  finalKillcamMarkers: number[],
+  visible: boolean,
+}
 
 export interface SavedOutputFolder {
   id: string,
@@ -137,6 +145,7 @@ export interface Config {
   keyframesEnabled: boolean,
   reducedMotion: 'always' | 'never' | 'user',
   ffmpegHwaccel: FfmpegHwAccel,
+  ffmpegPreviewEncoder: PreviewVideoEncoder,
 }
 
 export interface ApiActionRequest {

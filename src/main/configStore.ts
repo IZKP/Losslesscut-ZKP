@@ -185,6 +185,7 @@ const defaults: Config = {
   keyframesEnabled: true,
   reducedMotion: 'user',
   ffmpegHwaccel: 'none',
+  ffmpegPreviewEncoder: 'software',
 };
 
 const configFileName = 'config.json'; // note: this is also hard-coded inside electron-store
@@ -217,6 +218,10 @@ export function get<T extends keyof Config>(key: T): Config[T] {
 export function set<T extends keyof Config>(key: T, val: Config[T]) {
   if (val === undefined) store.delete(key);
   else store.set(key, val);
+}
+
+export function rememberMediaFile(filePath: string) {
+  store.set({ lastOpenedMediaFilePath: filePath, lastOpenedDirectoryPath: dirname(filePath) });
 }
 
 export function reset<T extends keyof Config>(key: T) {

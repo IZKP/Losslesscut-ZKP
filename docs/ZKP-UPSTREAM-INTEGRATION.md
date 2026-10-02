@@ -144,3 +144,58 @@ The lower median and return-file latencies are observed improvements, not a univ
 Final comparison reports: `temp/llc-playback-benchmark-8JGcyP`, `temp/llc-playback-benchmark-puzUfy` (before), `temp/llc-playback-benchmark-djlkz1`, `temp/llc-playback-benchmark-s8sepm` (after). The earlier `JnaZyX` timing run overlapped lint startup and is excluded; `Io6L1v` predates the stale-layout fix and is also excluded.
 
 Runtime reports: `temp/LosslessCut-ZKP-headless-diagnostics/report-2026-10-01T14-24-16-477Z.json`, `temp/llc-integration-smoke-cLc5qW/result.json`, `temp/llc-assisted-smoke-QM1VZf/result.json`, and `reports/transport-layout.json`. The earlier native test failed only its renamed diagnostic-event assertion; it was corrected and rerun with stronger reuse checks.
+
+## October 2: Four Follow-Up Tracks
+
+### Loading and Diagnostics
+
+- Moved COD marker persistence from synchronous whole-collection renderer proxies to validated per-file IPC. Unchanged marker data no longer rewrites settings or creates records just from viewing a video. The old death-only records, visibility, individual removals and OCR queue remain compatible.
+- Last-opened path initialization is lazy, and recording both last-file/last-folder preferences uses one settings write. File loading reuses the regular readable handle already validated by the main-process playback stream; the original permission-open fallback remains when streaming is unavailable. Export source-file checks are unchanged.
+- Added startup phase, stream-open, range-read/cancellation and FFprobe timing diagnostics. The owned 1.92 GB OBS sample contains 74 MP4 fragments. Chromium probes their headers with many seeks; speculative 1 MB reads discarded several MB per seek. Range reads now begin at 64 KB and grow to 1 MB after 512 KB of continuous consumption. Canceled requests stop without closing the shared player handle.
+- The initial renderer JS bundle decreased from about 6,610 KB to 4,936 KB (about 25%). JSON dialogs retain their existing JavaScript highlighting using the light build; GPS map code is loaded when its dialog is opened. This is a measured bundle reduction, not a guaranteed startup-time reduction.
+
+### Export Compatibility
+
+- Corrected crop metadata to add to the source's existing H.264/HEVC SPS crop, rather than overwrite codec padding. Container aspect metadata is kept consistent with requested SPS sample aspect. Other codecs retain display-aspect semantics.
+- Corrected MP3 output selection: MIME `audio/mpeg` is shared by MP2 and MP3 and cannot identify MP2 by itself. Codec/extension evidence now selects the proper container, while retaining the real MP2 correction.
+- All 25 expanded hidden export checks pass: AVC/HEVC crop and SAR, exact remaining-pixel frame checksums, AAC/MP3/FLAC audio cuts, cover-art duration, MPEG-4 display aspect, audio track language/title editing, external-audio timing offsets, Unicode/spaces/punctuation in filenames, eight-channel audio, B-frame smart-cut duration/decoding, and original chapter names/timing when combining.
+- The smart-cut and merge tests wait for animated controls and file metadata to settle. Earlier selector/timing failures were harness failures and are not reported as application fixes. Crop/aspect and MP3 failures were real code defects and were fixed.
+
+### Hardware Refinement
+
+- Added an explicit NVIDIA CUDA decoder option and a separate advanced **FFmpeg-assisted preview encoding** choice: Software, NVIDIA NVENC, or Intel Quick Sync. The new encoder selection affects only disposable assisted-playback frames, not lossless exports, smart-cut joins, or original footage.
+- Software decoding/encoding remain the defaults. Decoder failure retries CPU decoding; encoder failure independently retries software encoding. Canceled previews do not restart. Focused mocked-process tests cover independent failures and cancellation.
+- Eighteen source/decoder combinations and six source/preview-encoder combinations were exercised on this PC, using real 1080p H.264 plus generated HEVC Main10 and H.264 High10 fixtures. Intel QSV rejected the High10 fixture and the CPU fallback succeeded. A successful requested decode mode is not by itself proof that FFmpeg actually used hardware; hardware-format evidence is retained in the report.
+- Both GPU encoders produced 120 valid 800x450 H.264 frames for the four-second samples, with no decode errors. Software was faster in these short tests: real-H.264 preview averages about 534 ms software, 696 ms NVENC, 1,145 ms QSV. Codec/profile, driver, transfer costs and GPU load still matter; no universal GPU speedup is claimed.
+- Hidden HEVC playback passes actual picture, 2x speed, seek/resume and decoder fallback with both NVIDIA and Intel preview choices. HDR preview color fidelity and other machines/drivers are not comprehensively validated.
+
+### Newer Upstream Review
+
+GitHub `master` was checked again via `git ls-remote upstream refs/heads/master` on October 2 and still points to `70f2663a7a7c995903701acd2f616d057f4fdc2f`. There are no commits beyond the agreed pin to review or merge. No extra merge was manufactured, and no push/publication/promotion to `ZKP-Custom` occurred.
+
+### Evidence and Recovery
+
+- Recoverable pre-follow-up bundle and complete test distribution/settings: `D:/Codex/LosslessCut-Upstream-Integration/checkpoint-followup-20261001-101446`.
+- Export checks: `temp/export-compatibility-pAWJgP/result.json`; hardware matrix: `temp/hardware-matrix-r90AYv/result.json`.
+- NVIDIA/Intel live previews: `temp/llc-assisted-smoke-I3xz5V/result.json`, `temp/llc-assisted-smoke-61b1n2/result.json`.
+- Native playback: `temp/LosslessCut-ZKP-headless-diagnostics/report-2026-10-02T14-33-08-912Z.json`; UI: `reports/transport-layout.json` (800/1280/1920 pixels, real play-button clicks).
+- TypeScript passes, all 134 unit tests pass, and scoped new-helper/test lint passes. Whole-repository lint retains the previously documented baseline; detailed COD OCR accuracy remains deferred.
+- Final test revision is `3.69.0-zkp.upstream-test.2`. Production-style test packaging keeps all hardening fuses; inspector-enabled copies are isolated diagnostics only.
+
+### Final Real-File Comparison
+
+Two interleaved before/after runs used executables on C: NVMe, the same three owned 1.92 GB fragmented MP4 copies on D:, and 200 marker-file records. No build/compiler/hardware jobs ran during these comparisons. OS caches and normal user activity were not controlled.
+
+| Measurement | Previous Test Revision | Revision .2 |
+| --- | ---: | ---: |
+| Median decoded-ready switch, 12 samples each | 607.5 ms | 176.5 ms |
+| Mean decoded-ready switch, 12 samples each | 879 ms | 240.8 ms |
+| Forward switch range | 360-3,244 ms | 122-274 ms |
+| Return switch range | 793-1,124 ms | 333-484 ms |
+| Fresh-profile startup, 2 runs each | 7,510 / 3,133 ms | 5,882 / 2,418 ms |
+| Working set after run, KiB | 1,337,116 / 1,300,472 | 1,287,980 / 1,272,496 |
+| False playback toasts / uncaught exceptions | 0 / 0 | 0 / 0 |
+
+These are observed gains for this machine/sample, not a guarantee for every drive/file. Earlier D:-hosted executable experiments were much more variable: one baseline startup took 63 seconds and a preliminary follow-up hit its 45-second readiness timeout. They are retained, not silently discarded, but are not mixed into the final C:-hosted comparison. The diagnostics make remaining startup/storage stalls distinguishable from decoder/application work.
+
+Summary and exact reports: `reports/four-track-performance.json`, before `temp/llc-playback-benchmark-xOboqy` and `temp/llc-playback-benchmark-p41RL0`, after `temp/llc-playback-benchmark-p8Y7aZ` and `temp/llc-playback-benchmark-8cigT6`. The final broader runtime suite also passes all 25 assertions, including independent hardware controls and retained custom behavior (`temp/llc-integration-smoke-hAGoox/result.json`).

@@ -88,6 +88,14 @@ try {
   await action('toggleSettings');
   const advanced = page.getByText('Show advanced settings', { exact: true }).locator('xpath=ancestor::tr').getByRole('switch');
   if (await advanced.getAttribute('aria-checked') !== 'true') await advanced.dispatchEvent('click');
+  const previewEncoder = page.getByText('FFmpeg-assisted preview encoding', { exact: true }).locator('xpath=ancestor::tr[1]').getByRole('combobox');
+  const hardwareDecoder = page.getByText('FFmpeg hardware decoding', { exact: true }).locator('xpath=ancestor::tr[1]').getByRole('combobox');
+  check('GPU preview encoding defaults to software independently of decoding', await previewEncoder.inputValue() === 'software' && await hardwareDecoder.inputValue() === 'none');
+  await previewEncoder.selectOption('nvidia');
+  await hardwareDecoder.selectOption('cuda');
+  check('GPU encoding and CUDA decoding controls accept independent selections', await previewEncoder.inputValue() === 'nvidia' && await hardwareDecoder.inputValue() === 'cuda');
+  await previewEncoder.selectOption('software');
+  await hardwareDecoder.selectOption('none');
   const bufferCount = page.getByText('Background video players', { exact: true }).locator('xpath=ancestor::tr').getByRole('combobox');
   const bufferBudget = page.getByText('Background buffer budget (estimated)', { exact: true }).locator('xpath=ancestor::tr').getByRole('combobox');
   check('Old settings receive safe background-buffer defaults', await bufferCount.inputValue() === '3' && await bufferBudget.inputValue() === '256');

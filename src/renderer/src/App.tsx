@@ -88,7 +88,7 @@ import {
   readFileStats,
   appendDiagnosticLog,
   createPlaybackStream,
-  releasePlaybackStream,
+  releasePlaybackStream, readCodMarkerData, saveCodMarkerData,
   transferTimestamps,
   getOutFileExtension,
   getSuffixedOutPath,
@@ -153,7 +153,6 @@ function getHevcPlaybackSupport() {
 }
 
 const defaultDetectedFps = 60;
-const codDeathMarkerStoreLimit = 200;
 const codAssistDebugDirName = 'cod-assist-debug';
 const codOcrRegions: CodOcrRegionName[] = ['title', 'deathCard', 'respawn', 'killfeed'];
 const folderPlaylistWatchDebounceMs = 450;
@@ -316,28 +315,6 @@ async function getPathAvailability(paths: string[]) {
 
 function getDefaultDetectedFps() {
   return defaultDetectedFps;
-}
-
-function getCodDeathMarkerStore() {
-  return configStore.get('codDeathMarkersByFile') ?? {};
-}
-
-function getCodDeathMarkerData(path: string | undefined) {
-  if (path == null) return { markers: [], finalKillcamMarkers: [], visible: true };
-  const data = getCodDeathMarkerStore()[path];
-  return { markers: data?.markers ?? [], finalKillcamMarkers: data?.finalKillcamMarkers ?? [], visible: data?.visible ?? true };
-}
-
-function saveCodDeathMarkerData(path: string, data: { markers: number[], finalKillcamMarkers: number[], visible: boolean }) {
-  const store = getCodDeathMarkerStore();
-  const entries = Object.entries({
-    ...store,
-    [path]: { ...data, updatedAt: Date.now() },
-  })
-    .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
-    .slice(0, codDeathMarkerStoreLimit);
-
-  configStore.set('codDeathMarkersByFile', Object.fromEntries(entries));
 }
 
 function extractJpegsFromBuffer(buffer: Uint8Array) {
@@ -782,7 +759,7 @@ function App() {
 
   // State per application launch
   const [ffmpegInfo, setFfmpegInfo] = useState<Awaited<ReturnType<typeof runStartupCheck>>>();
-  const lastOpenedPathRef = useRef<string | undefined>(configStore.get('lastOpenedMediaFilePath') ?? configStore.get('lastOpenedDirectoryPath'));
+  const [lastOpenedPathRef] = useState(() => ({ current: configStore.get('lastOpenedMediaFilePath') ?? configStore.get('lastOpenedDirectoryPath') }));
   const currentFilePathRef = useRef<string>(undefined);
   const [showRightBar, setShowRightBar] = useState(true);
   const [lastCommandsVisible, setLastCommandsVisible] = useState(false);
@@ -839,7 +816,7 @@ function App() {
   const reportedMissingCurrentFileRef = useRef<string>(undefined);
 
   const allUserSettings = useUserSettingsRoot();
-  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, playbackBufferCount, playbackBufferBudgetMb, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel } = allUserSettings.settings;
+  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, playbackBufferCount, playbackBufferBudgetMb, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel, ffmpegPreviewEncoder } = allUserSettings.settings;
   const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, setLoopCurrentVideo, setLoopCurrentSegment, prefersReducedMotion } = allUserSettings;
 
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(!simpleMode);
@@ -1816,7 +1793,7 @@ function App() {
         console.warn('Unable to save COD Assist debug report', err);
       }
 
-      saveCodDeathMarkerData(scanFilePath, { markers, finalKillcamMarkers: finalMarkers, visible: true });
+      await saveCodMarkerData(scanFilePath, { markers, finalKillcamMarkers: finalMarkers, visible: true });
       if (currentFilePathRef.current === scanFilePath) {
         setCodDeathMarkerFilePath(scanFilePath);
         setCodDeathMarkers(markers);
@@ -1897,24 +1874,22 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (filePath == null) return;
-
-    const savedData = getCodDeathMarkerData(filePath);
-    const markers = savedData.markers
-      .filter((time) => Number.isFinite(time) && time >= 0 && (fileDuration == null || time <= fileDuration))
-      .sort((a, b) => a - b);
-    const finalKillcamMarkers = savedData.finalKillcamMarkers
-      .filter((time) => Number.isFinite(time) && time >= 0 && (fileDuration == null || time <= fileDuration))
-      .sort((a, b) => a - b);
-    setCodDeathMarkerFilePath(filePath);
-    setCodDeathMarkers(markers);
-    setCodFinalKillcamMarkers(finalKillcamMarkers);
-    setCodDeathMarkersVisible(savedData.visible);
+    if (filePath == null) return undefined;
+    let cancelled = false;
+    void readCodMarkerData(filePath).then((savedData) => {
+      if (cancelled) return;
+      const validTimes = (times: number[]) => times.filter((time) => Number.isFinite(time) && time >= 0 && (fileDuration == null || time <= fileDuration)).sort((a, b) => a - b);
+      setCodDeathMarkerFilePath(filePath);
+      setCodDeathMarkers(validTimes(savedData.markers));
+      setCodFinalKillcamMarkers(validTimes(savedData.finalKillcamMarkers));
+      setCodDeathMarkersVisible(savedData.visible);
+    }).catch((err) => { if (!cancelled) console.error('Failed to load saved COD markers', err); });
+    return () => { cancelled = true; };
   }, [fileDuration, filePath]);
 
   useEffect(() => {
     if (filePath == null || codDeathMarkerFilePath !== filePath) return;
-    saveCodDeathMarkerData(filePath, { markers: codDeathMarkers, finalKillcamMarkers: codFinalKillcamMarkers, visible: codDeathMarkersVisible });
+    void saveCodMarkerData(filePath, { markers: codDeathMarkers, finalKillcamMarkers: codFinalKillcamMarkers, visible: codDeathMarkersVisible }).catch((err) => console.error('Failed to save COD markers', err));
   }, [codDeathMarkerFilePath, codDeathMarkers, codDeathMarkersVisible, codFinalKillcamMarkers, filePath]);
 
   const shouldShowKeyframes = keyframesEnabled && hasVideo && calcShouldShowKeyframes(zoomedDuration);
@@ -3040,9 +3015,9 @@ function App() {
     setWorking({ text: i18n.t('Loading file') });
     let committed = false;
     try {
-      playbackBuffers.reserve(fp);
+      const preparedEntry = playbackBuffers.reserve(fp);
       // Need to check if file is actually readable
-      const pathReadAccessErrorCode = await getPathReadAccessError(fp);
+      const [pathReadAccessErrorCode, preparedStream] = await Promise.all([getPathReadAccessError(fp), preparedEntry.promise.catch(() => undefined)]);
       if (pathReadAccessErrorCode != null) {
         diagnosticLog('loadMedia.readAccess.error', { path: fp, code: pathReadAccessErrorCode });
         let errorMessage: string | undefined;
@@ -3053,15 +3028,19 @@ function App() {
         return;
       }
 
+      logStage('path-access');
+
       // Not sure why this one is needed, but I think sometimes fs.access doesn't fail but it fails when actually trying to read
-      if (!(await havePermissionToReadFile(fp))) {
+      // The main-process stream already opened and validated a regular readable file.
+      // Avoid a second renderer open; retain it as a fallback when streaming is unavailable.
+      if (preparedStream?.token == null && !(await havePermissionToReadFile(fp))) {
         diagnosticLog('loadMedia.permission.error', { path: fp });
         errorToast(i18n.t('You do not have permission to access this file'));
         return;
       }
 
       diagnosticLog('loadMedia.ffprobe.start', { path: fp });
-      logStage('access');
+      logStage('open-access');
       const [ffprobeMeta, fileStats] = await Promise.all([getCachedFfprobeMeta(fp), readFileStats(fp)]);
       diagnosticLog('loadMedia.ffprobe.success', { path: fp, streams: ffprobeMeta.streams.length, duration: ffprobeMeta.format.duration, size: fileStats.size });
       logStage('metadata');
@@ -3162,8 +3141,7 @@ function App() {
       // This needs to be last, because it triggers <video> to load the video
       // If not, onVideoError might be triggered before setWorking() has been cleared.
       // https://github.com/mifi/lossless-cut/issues/515
-      configStore.set('lastOpenedMediaFilePath', fp);
-      configStore.set('lastOpenedDirectoryPath', dirname(fp));
+      configStore.rememberMediaFile(fp);
       lastOpenedPathRef.current = fp;
       autoPlayNextFileRef.current = true;
       committed = true;
@@ -4683,7 +4661,7 @@ function App() {
                     </PreparedVideo>
 
                     {playbackFilePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={playbackMediaFilePath ?? filePath!} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef}
-                        ffmpegHwaccel={ffmpegHwaccel} mediaSourceQuality={mediaSourceQuality} onPreviewFailed={handleCompatPreviewFailed}
+                        ffmpegHwaccel={ffmpegHwaccel} ffmpegPreviewEncoder={ffmpegPreviewEncoder} mediaSourceQuality={mediaSourceQuality} onPreviewFailed={handleCompatPreviewFailed}
                         onPreviewReady={handleCompatPreviewReady} />}
 
                     {playbackCopyCoverUri != null && (

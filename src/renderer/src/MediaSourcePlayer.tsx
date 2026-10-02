@@ -8,12 +8,12 @@ import isDev from './isDev';
 import type { ChromiumHTMLVideoElement } from './types';
 import type { FFprobeStream } from '../../common/ffprobe';
 import { getFrameDuration } from './util';
-import type { AudioStreamInfo, FfmpegHwAccel } from '../../common/types';
+import type { AudioStreamInfo, FfmpegHwAccel, PreviewVideoEncoder } from '../../common/types';
 
 const { compatPlayer: { createMediaSourceStream } } = window.require('@electron/remote').require('./index.js');
 
 
-async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, audioStreams, seekTo, signal, size, fps, rotate, onCanPlay, onResetNeeded, onWaiting, ffmpegHwaccel }: {
+async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, audioStreams, seekTo, signal, size, fps, rotate, onCanPlay, onResetNeeded, onWaiting, ffmpegHwaccel, ffmpegPreviewEncoder }: {
   path: string,
   slaveVideo: ChromiumHTMLVideoElement,
   masterVideo: ChromiumHTMLVideoElement,
@@ -28,6 +28,7 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   onResetNeeded: () => void,
   onWaiting: () => void,
   ffmpegHwaccel: FfmpegHwAccel,
+  ffmpegPreviewEncoder: PreviewVideoEncoder,
 }) {
   if (signal.aborted) return;
   let canPlay = false;
@@ -92,7 +93,7 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
     throw new Error(`Unsupported MIME type or codec: ${mimeCodec}`);
   }
 
-  mediaSourceProcess = createMediaSourceStream({ path, videoStreamIndex, audioStreams, seekTo, size, fps, rotate, ffmpegHwaccel });
+  mediaSourceProcess = createMediaSourceStream({ path, videoStreamIndex, audioStreams, seekTo, size, fps, rotate, ffmpegHwaccel, ffmpegPreviewEncoder });
   console.log('Waiting for media source process to emit first data...');
   const readChunk = await mediaSourceProcess.promise;
   if (readChunk == null) {
@@ -322,7 +323,7 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   processChunk();
 }
 
-function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed, onPreviewReady, ffmpegHwaccel }: {
+function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed, onPreviewReady, ffmpegHwaccel, ffmpegPreviewEncoder }: {
   rotate: number | undefined,
   filePath: string,
   videoStream: FFprobeStream | undefined,
@@ -330,6 +331,7 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
   masterVideoRef: RefObject<HTMLVideoElement | null>,
   mediaSourceQuality: number,
   ffmpegHwaccel: FfmpegHwAccel,
+  ffmpegPreviewEncoder: PreviewVideoEncoder,
   onPreviewFailed?: (() => void) | undefined,
   onPreviewReady?: (() => void) | undefined,
 }) {
@@ -415,6 +417,7 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
           fps,
           rotate,
           ffmpegHwaccel,
+          ffmpegPreviewEncoder,
           onCanPlay: () => {
             if (!isCurrent()) return;
             if (startupTimeout != null) clearTimeout(startupTimeout);
@@ -450,7 +453,7 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
       abortController?.abort();
     };
     // Important that we also have eventId in the deps, so that we can restart the preview when the eventId changes
-  }, [audioStreamsForPreview, ffmpegHwaccel, filePath, masterVideoRef, mediaSourceQuality, rotate, videoStream]);
+  }, [audioStreamsForPreview, ffmpegHwaccel, ffmpegPreviewEncoder, filePath, masterVideoRef, mediaSourceQuality, rotate, videoStream]);
 
   const onFocus = useCallback<FocusEventHandler<HTMLVideoElement>>((e) => {
     // prevent video element from stealing focus in fullscreen mode https://github.com/mifi/lossless-cut/issues/543#issuecomment-1868167775

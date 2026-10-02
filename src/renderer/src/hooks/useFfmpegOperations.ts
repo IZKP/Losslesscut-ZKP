@@ -1,3 +1,4 @@
+import { addVideoCrops } from '../../../common/videoCrop.js';
 import { useCallback } from 'react';
 import sum from 'lodash/sum';
 import pMap from 'p-map';
@@ -5,7 +6,7 @@ import invariant from 'tiny-invariant';
 import i18n from 'i18next';
 
 import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix, assertFileExists } from '../util';
-import { isCuttingStart, isCuttingEnd, runFfmpegWithProgress, getFfCommandLine, getDuration, createChaptersFromSegments, readFileFfprobeMeta, getExperimentalArgs, getVideoTimescaleArgs, logStdoutStderr, runFfmpegConcat, RefuseOverwriteError, runFfmpeg } from '../ffmpeg';
+import { isCuttingStart, isCuttingEnd, runFfmpegWithProgress, getFfCommandLine, getDuration, readSourceVideoCrop, createChaptersFromSegments, readFileFfprobeMeta, getExperimentalArgs, getVideoTimescaleArgs, logStdoutStderr, runFfmpegConcat, RefuseOverwriteError, runFfmpeg } from '../ffmpeg';
 import { getEffectiveAvoidNegativeTs, getMapStreamsArgs, getStreamIdsToCopy, isCopyingOnlyAudioStreams } from '../util/streams';
 import { needsSmartCut, getCodecParams } from '../smartcut';
 import { getGuaranteedSegments, isDurationValid } from '../segments';
@@ -437,7 +438,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       } }),
     });
 
-    const customParamsArgs = (() => {
+    const customParamsArgs = await (async () => {
       const ret: string[] = [];
       for (const [fileId, { paramsByStream }] of paramsByFile.entries()) {
         for (const [streamId, streamParams] of paramsByStream.entries()) {
@@ -466,7 +467,9 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
                 const streamInfo = getStream();
                 const codecName = streamInfo?.codec_name;
 
-                const cropParams = `crop_left=${left}:crop_right=${right}:crop_top=${top}:crop_bottom=${bottom}`;
+                const sourceCrop = codecName === 'h264' || codecName === 'hevc' ? await readSourceVideoCrop(fileId, streamId, codecName) : { left: 0, right: 0, top: 0, bottom: 0 };
+                const crop = addVideoCrops(sourceCrop, { left, right, top, bottom });
+                const cropParams = `crop_left=${crop.left}:crop_right=${crop.right}:crop_top=${crop.top}:crop_bottom=${crop.bottom}`;
                 if (codecName === 'h264') {
                   bitstreamFilters.push(`h264_metadata=${cropParams}`);
                 } else if (codecName === 'hevc') {
@@ -487,8 +490,12 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
                 } else if (codecName === 'hevc') {
                   bitstreamFilters.push(`hevc_metadata=sample_aspect_ratio=${num}/${den}`);
                 } else {
-                  // For non-H264/HEVC codecs, use container-level -aspect flag
-                  ret.push('-aspect', `${num}:${den}`);
+                  // Other codecs use display aspect ratio at the container level.
+                  ret.push(`-aspect:${outputIndex}`, `${num}:${den}`);
+                }
+                if ((codecName === 'h264' || codecName === 'hevc') && streamInfo?.width && streamInfo.height) {
+                  // Keep container SAR consistent with SPS SAR; muxers still use the input dimensions.
+                  ret.push(`-aspect:${outputIndex}`, `${streamInfo.width * num}:${streamInfo.height * den}`);
                 }
               }
             }

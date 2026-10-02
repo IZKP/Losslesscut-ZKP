@@ -217,6 +217,8 @@ export default function useUserSettingsRoot() {
 
   const [ffmpegHwaccel, setFfmpegHwaccel] = useState(safeGetConfigInitial('ffmpegHwaccel'));
   useEffect(() => safeSetConfig({ ffmpegHwaccel }), [ffmpegHwaccel]);
+  const [ffmpegPreviewEncoder, setFfmpegPreviewEncoder] = useState(safeGetConfigInitial('ffmpegPreviewEncoder'));
+  useEffect(() => safeSetConfig({ ffmpegPreviewEncoder }), [ffmpegPreviewEncoder]);
 
   const resetKeyBindings = useCallback(() => {
     configStore.reset('keyBindings');
@@ -327,6 +329,7 @@ export default function useUserSettingsRoot() {
     thumbnailsEnabled,
     keyframesEnabled,
     ffmpegHwaccel,
+    ffmpegPreviewEncoder,
     reducedMotion,
   };
 
@@ -416,6 +419,7 @@ export default function useUserSettingsRoot() {
     prefersReducedMotion,
     setReducedMotion,
     setFfmpegHwaccel,
+    setFfmpegPreviewEncoder,
     springAnimation,
   };
 }

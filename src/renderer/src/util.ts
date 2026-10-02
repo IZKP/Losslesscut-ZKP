@@ -10,7 +10,7 @@ import invariant from 'tiny-invariant';
 
 import { ffmpegExtractWindow } from './util/constants';
 import { appName } from '../../main/common';
-import type { EnableImportChapters, Html5ifyMode } from '../../common/types';
+import type { CodMarkerData, EnableImportChapters, Html5ifyMode } from '../../common/types';
 import { UserFacingError } from '../errors';
 import type { FFprobeFormat } from '../../common/ffprobe';
 
@@ -39,6 +39,10 @@ export const createPlaybackStream = async (sourcePath: string) => ipcRenderer.in
 }>;
 
 export const releasePlaybackStream = async (token: string) => ipcRenderer.invoke('releasePlaybackStream', token) as Promise<boolean>;
+
+export const readCodMarkerData = async (path: string) => ipcRenderer.invoke('readCodMarkers', path) as Promise<CodMarkerData>;
+
+export const saveCodMarkerData = async (path: string, data: CodMarkerData) => ipcRenderer.invoke('saveCodMarkers', path, data) as Promise<boolean>;
 
 export const appendDiagnosticLog = async (entry: Record<string, unknown>) => ipcRenderer.invoke('appendDiagnosticLog', entry);
 
