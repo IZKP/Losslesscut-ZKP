@@ -60,6 +60,15 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
         return;
       }
 
+      if (stdout.errored) {
+        reject(stdout.errored);
+        return;
+      }
+      if (stdout.readableEnded || stdout.destroyed) {
+        resolve(null);
+        return;
+      }
+
       // eslint-disable-next-line no-shadow
       let cleanup: () => void;
 
@@ -81,11 +90,13 @@ export function createMediaSourceStream(params: Parameters<typeof createMediaSou
       cleanup = () => {
         stdout.off('data', onData);
         stdout.off('error', onError);
+        stdout.off('end', onClose);
         stdout.off('close', onClose);
       };
 
       stdout.once('data', onData);
       stdout.once('error', onError);
+      stdout.once('end', onClose);
       stdout.once('close', onClose);
 
       stdout.resume();

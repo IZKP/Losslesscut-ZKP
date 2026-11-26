@@ -134,4 +134,57 @@ describe('bounded reusable playback buffers', () => {
     buffers.trim();
     expect(broken.disposed).toBe(true);
   });
+
+  it('opens a fresh player if a background preload failed before adoption', async () => {
+    const { buffers, close, videos } = harness();
+    buffers.setTargets(['B']);
+    const broken = buffers.prepare('B');
+    await broken.promise;
+    broken.video.onerror?.(new Event('error'));
+
+    const replacement = buffers.take('B');
+    await replacement.promise;
+    expect(replacement).not.toBe(broken);
+    expect(replacement.video).not.toBe(broken.video);
+    expect(replacement.active).toBe(true);
+    expect(replacement.reusable).toBe(true);
+    expect(broken.disposed).toBe(true);
+    expect(videos).toHaveLength(2);
+    expect(close).toHaveBeenCalledExactlyOnceWith('B');
+    buffers.release(replacement);
+  });
+
+  it('retries a failed stream open instead of adopting its failed result', async () => {
+    const open = vi.fn()
+      .mockResolvedValueOnce({ errorCode: 'EIO' })
+      .mockResolvedValueOnce({ token: 'reopened', url: 'stream:reopened' });
+    const { buffers } = harness(open);
+    buffers.setTargets(['B']);
+    const broken = buffers.prepare('B');
+    await broken.promise;
+
+    const replacement = buffers.take('B');
+    expect(await replacement.promise).toEqual({ token: 'reopened', url: 'stream:reopened' });
+    expect(broken.disposed).toBe(true);
+    expect(open).toHaveBeenCalledTimes(2);
+    buffers.release(replacement);
+  });
+
+  it('replaces a parked player whose native element reports an error', async () => {
+    const { buffers } = harness();
+    buffers.setTargets(['A']);
+    const previous = buffers.take('A');
+    await previous.promise;
+    // eslint-disable-next-line unicorn/prefer-add-event-listener
+    previous.video.onerror = null;
+    expect(buffers.park(previous.video)).toBe(true);
+    Object.defineProperty(previous.video, 'error', { value: { code: 2, message: 'read failed' } });
+
+    const reserved = buffers.reserve('A');
+    await reserved.promise;
+    expect(reserved).not.toBe(previous);
+    expect(previous.disposed).toBe(true);
+    expect(reserved.reserved).toBe(true);
+    buffers.clear();
+  });
 });

@@ -66,7 +66,7 @@ export class PlaybackBuffers {
 
   prepare(path: string, reserved = false): BufferedPlayer {
     const existing = this.byPath.get(path);
-    if (existing != null && !existing.disposed && existing.reusable && !existing.active) {
+    if (existing != null && !existing.disposed && existing.reusable && existing.video.error == null && !existing.active) {
       existing.reserved ||= reserved;
       return existing;
     }
@@ -127,7 +127,7 @@ export class PlaybackBuffers {
 
   take(path: string) {
     const cached = this.byPath.get(path);
-    const entry = cached != null && !cached.disposed && !cached.active ? cached : this.prepare(path, true);
+    const entry = cached != null && !cached.disposed && cached.reusable && cached.video.error == null && !cached.active ? cached : this.prepare(path, true);
     this.options.event(entry.video.readyState >= 2 ? 'preload.hit' : 'preload.foregroundReady', { path, readyState: entry.video.readyState });
     entry.active = true;
     entry.reserved = false;

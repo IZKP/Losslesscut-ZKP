@@ -59,6 +59,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
     if (seekingRef.current) {
       seekToRef.current = seekTo;
     } else {
+      seekToRef.current = undefined;
       videoRef.current!.currentTime = seekTo;
       // safety precaution:
       seekingRef.current = setTimeout(() => {
@@ -153,6 +154,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
 
     if (resetPlaybackRate) setPlaybackRate(outputPlaybackRate);
     video.play().then(() => {
+      if (videoRef.current !== video || video.paused || video.ended) return;
       playingRef.current = true;
       setPlaying(true);
     }).catch((err) => {
