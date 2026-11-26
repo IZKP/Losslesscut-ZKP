@@ -6,7 +6,7 @@ describe('cleanup selection uses the same geometry as preview object-fit', () =>
   const video = { width: 1920, height: 1080 };
   it('maps the left edge to the first visible source pixel in cover mode', () => {
     const rect = getPreviewContentRect(box, video, 'cover')!;
-    expect(-rect.left * video.width / rect.width).toBeCloseTo(420);
+    expect((-rect.left * video.width) / rect.width).toBeCloseTo(420);
     expect(rect.height).toBe(1000);
   });
   it('maps letterbox, stretch and unscaled content', () => {

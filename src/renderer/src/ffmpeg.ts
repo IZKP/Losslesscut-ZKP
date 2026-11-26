@@ -8,7 +8,7 @@ import minBy from 'lodash/minBy';
 import invariant from 'tiny-invariant';
 
 import { pcmAudioCodecs, isMov } from './util/streams';
-import { isExecaError } from './util';
+import { decodeText, isExecaError, safeCreateBlob } from './util';
 import { isDurationValid } from './segments';
 import z from 'zod';
 import type { FFprobeChapter, FFprobeFormat, FFprobeProbeResult, FFprobeStream } from '../../common/ffprobe';
@@ -33,23 +33,14 @@ export class RefuseOverwriteError extends Error {
   }
 }
 
-export function safeCreateBlob(array: Uint8Array, options?: BlobPropertyBag) {
-  // if we don't do this when creating a Blob, we get:
-  // "Failed to construct 'Blob': The provided ArrayBufferView value must not be resizable."
-  // maybe when moving away from @electron/remote, it's not needed anymore?
-  // https://stackoverflow.com/a/25255750/6519037
-  const cloned = new Uint8Array(array);
-  return new Blob([cloned], options);
-}
-
 export function logStdoutStderr({ stdout, stderr }: { stdout: Uint8Array, stderr: Uint8Array }) {
   if (stdout.length > 0) {
     console.log('%cSTDOUT:', 'color: green; font-weight: bold');
-    console.log(new TextDecoder().decode(stdout));
+    console.log(decodeText(stdout));
   }
   if (stderr.length > 0) {
     console.log('%cSTDERR:', 'color: blue; font-weight: bold');
-    console.log(new TextDecoder().decode(stderr));
+    console.log(decodeText(stderr));
   }
 }
 
@@ -80,11 +71,12 @@ export async function readFrames({ filePath, from, to, streamIndex }: {
 }) {
   const intervalsArgs = from != null && to != null ? ['-read_intervals', `${from}%${to}`] : [];
   const { stdout } = await runFfprobe(['-v', 'error', ...intervalsArgs, '-show_packets', '-select_streams', String(streamIndex), '-show_entries', 'packet=pts_time,flags', '-of', 'json', filePath], { logCli: false });
-  const packetsFiltered: Frame[] = (JSON.parse(new TextDecoder().decode(stdout)).packets as { flags: string, pts_time: string }[])
+  const createdAt = new Date();
+  const packetsFiltered: Frame[] = (JSON.parse(decodeText(stdout)).packets as { flags: string, pts_time: string }[])
     .map((p) => ({
-      keyframe: p.flags[0] === 'K',
+      keyframe: p.flags.startsWith('K'),
       time: parseFloat(p.pts_time),
-      createdAt: new Date(),
+      createdAt,
     }))
     .filter((p) => !Number.isNaN(p.time));
 
@@ -141,6 +133,7 @@ export async function findKeyframeNearTime({ filePath, streamIndex, time, mode }
 
 // todo this is not in use
 // https://stackoverflow.com/questions/14005110/how-to-split-a-video-using-ffmpeg-so-that-each-chunk-starts-with-a-key-frame
+// eslint-disable-next-line unicorn-js/prefer-https -- TODO fix (new rule in @mifi/lint-config)
 // http://kicherer.org/joomla/index.php/de/blog/42-avcut-frame-accurate-video-cutting-with-only-small-quality-loss
 export function getSafeCutTime(frames: Frame[], cutTime: number, nextMode: boolean) {
   const sigma = 0.01;
@@ -161,28 +154,17 @@ export function getSafeCutTime(frames: Frame[], cutTime: number, nextMode: boole
     return time;
   }
 
-  const findReverseIndex = <T>(arr: T[], cb: (value: T, i: number, obj: T[]) => unknown) => {
-    // eslint-disable-next-line unicorn/no-array-callback-reference
-    const ret = [...arr].reverse().findIndex(cb);
-    if (ret === -1) return -1;
-    return arr.length - 1 - ret;
-  };
-
-  index = findReverseIndex(frames, (f) => f.time <= cutTime + sigma);
+  index = frames.findLastIndex((f) => f.time <= cutTime + sigma);
   if (index === -1) throw new UserFacingError(i18n.t('Failed to find any prev frame'));
   if (index === 0) throw new UserFacingError(i18n.t('We are on the first frame'));
 
-  if (index === frames.length - 1) {
-    // Last frame of video, no need to modify cut time
-    return undefined;
-  }
-  if (frames[index + 1]!.keyframe) {
-    // Already on frame before keyframe, no need to modify cut time
+  if (index === frames.length - 1 || frames[index + 1]!.keyframe) {
+    // Last frame of video, or already on frame before keyframe: no need to modify cut time
     return undefined;
   }
 
   // We are not on a frame before keyframe, look for preceding keyframe instead
-  index = findReverseIndex(frames, (f) => f.keyframe && f.time <= cutTime + sigma);
+  index = frames.findLastIndex((f) => f.keyframe && f.time <= cutTime + sigma);
   if (index === -1) throw new UserFacingError(i18n.t('Failed to find any prev keyframe'));
   if (index === 0) throw new UserFacingError(i18n.t('We are on the first keyframe'));
 
@@ -190,9 +172,11 @@ export function getSafeCutTime(frames: Frame[], cutTime: number, nextMode: boole
   return frames[index - 1]!.time;
 }
 
+// eslint-disable-next-line unicorn-js/consistent-compound-words -- TODO fix (new rule in @mifi/lint-config)
 export function findNearestKeyFrameTime({ frames, time, direction }: { frames: Frame[], time: number, direction: number }) {
   const keyframes = frames.filter((f) => f.keyframe && (direction > 0 ? f.time >= time : f.time <= time));
   if (keyframes.length === 0) return undefined;
+  // eslint-disable-next-line unicorn-js/consistent-compound-words -- TODO fix (new rule in @mifi/lint-config)
   const nearestKeyFrame = sortBy(keyframes, (keyframe) => (direction > 0 ? keyframe.time - time : time - keyframe.time))[0];
   if (!nearestKeyFrame) return undefined;
   return nearestKeyFrame.time;
@@ -220,10 +204,10 @@ export function tryMapChaptersToEdl(chapters: FFprobeChapter[]) {
 }
 
 /**
- * Some of the detected input formats are not the same as the muxer name used for encoding.
- * Therefore we have to map between detected input format and encode format
- * See also ffmpeg -formats
- */
+Some of the detected input formats are not the same as the muxer name used for encoding.
+Therefore we have to map between detected input format and encode format
+See also ffmpeg -formats
+*/
 function mapInputToOutputFormat(requestedFormat: string | undefined) {
   // see file aac raw adts.aac
   if (requestedFormat === 'aac') return 'adts';
@@ -342,7 +326,7 @@ export async function readFileFfprobeMeta(filePath: string) {
     let decoded: string | undefined;
     try {
       // https://github.com/mifi/lossless-cut/issues/1342
-      decoded = new TextDecoder().decode(stdout);
+      decoded = decodeText(stdout);
       parsedJson = JSON.parse(decoded);
     } catch {
       console.log('ffprobe stdout:', decoded ?? stdout);
@@ -396,7 +380,7 @@ export async function extractSubtitleTrack(filePath: string, streamId: number) {
   ];
 
   const { stdout } = await runFfmpeg(args);
-  return new TextDecoder().decode(stdout);
+  return decodeText(stdout);
 }
 
 export async function extractSubtitleTrackToSegments(filePath: string, streamId: number) {
@@ -432,7 +416,7 @@ export async function renderThumbnails({ filePath, from, duration, onThumbnail, 
   signal: AbortSignal,
 }) {
   const numThumbs = 10;
-  const thumbTimes = Array.from({ length: numThumbs }).fill(undefined).map((_unused, i) => (from + ((duration * i) / numThumbs)));
+  const thumbTimes = Array.from({ length: numThumbs }, (_unused, i) => (from + ((duration * i) / numThumbs)));
   // console.log(thumbTimes);
 
   await pMap(thumbTimes, async (time) => {
@@ -445,7 +429,7 @@ export async function extractWaveform({ filePath, outPath }: { filePath: string,
   const numSegs = 10;
   const duration = 60 * 60;
   const maxLen = 0.1;
-  const segments = Array.from({ length: numSegs }).fill(undefined).map((_unused, i) => [i * (duration / numSegs), Math.min(duration / numSegs, maxLen)] as const);
+  const segments = Array.from({ length: numSegs }, (_unused, i) => [i * (duration / numSegs), Math.min(duration / numSegs, maxLen)] as const);
 
   // https://superuser.com/questions/681885/how-can-i-remove-multiple-segments-from-a-video-using-ffmpeg
   let filter = segments.map(([from, len], i) => `[0:a]atrim=start=${from}:end=${from + len},asetpts=PTS-STARTPTS[a${i}]`).join(';');
@@ -469,9 +453,9 @@ export async function extractWaveform({ filePath, outPath }: { filePath: string,
 }
 
 export function isIphoneHevc(format: FFprobeFormat, streams: FFprobeStream[]) {
-  if (!streams.some((s) => s.codec_name === 'hevc')) return false;
-  const makeTag = format.tags && format.tags['com.apple.quicktime.make'];
-  const modelTag = format.tags && format.tags['com.apple.quicktime.model'];
+  if (streams.every((s) => s.codec_name !== 'hevc')) return false;
+  const makeTag = format.tags?.['com.apple.quicktime.make'];
+  const modelTag = format.tags?.['com.apple.quicktime.model'];
   return (makeTag === 'Apple' && modelTag?.startsWith('iPhone'));
 }
 
@@ -482,7 +466,7 @@ export function isProblematicAvc1(outFormat: string | undefined, streams: FFprob
 }
 
 function parseFfprobeFps(stream: FFprobeStream) {
-  const match = typeof stream.avg_frame_rate === 'string' && stream.avg_frame_rate.match(/^(\d+)\/(\d+)$/);
+  const match = typeof stream.avg_frame_rate === 'string' && /^(\d+)\/(\d+)$/.exec(stream.avg_frame_rate);
   if (!match) return undefined;
   const num = parseInt(match[1]!, 10);
   const den = parseInt(match[2]!, 10);
@@ -528,9 +512,10 @@ function parseTimecode(str: string, frameRate?: number | undefined) {
 export function getTimecodeFromStreams(streams: FFprobeStream[]) {
   console.log('Trying to load timecode');
   let foundTimecode: number | undefined;
+  // eslint-disable-next-line unicorn-js/no-unused-builtin-method-return -- TODO fix (new rule in @mifi/lint-config)
   streams.find((stream) => {
     try {
-      if (stream.tags && stream.tags['timecode']) {
+      if (stream.tags?.['timecode']) {
         const fps = getStreamFps(stream);
         foundTimecode = parseTimecode(stream.tags['timecode'], fps);
         console.log('Loaded timecode', stream.tags['timecode'], 'from stream', stream.index);
@@ -560,9 +545,10 @@ export async function runFfmpegStartupCheck() {
   await checkFfExists('ffprobe');
 
   // will throw if exit code != 0
-  await runFfmpeg(['-hide_banner', '-f', 'lavfi', '-i', 'nullsrc=s=256x256:d=1', '-f', 'null', '-']);
-  const { stdout } = await runFfprobe(['-v', '0', '-of', 'json', '-show_program_version']);
-  return ffprobeVersionSchema.parse(JSON.parse(new TextDecoder().decode(stdout)));
+  const { stderr: ffmpegStderr } = await runFfmpeg(['-f', 'lavfi', '-i', 'nullsrc=s=256x256:d=1', '-f', 'null', '-']);
+  console.log('FFmpeg startup check output:', decodeText(ffmpegStderr));
+  const { stdout: ffprobeStout } = await runFfprobe(['-v', '0', '-of', 'json', '-show_program_version']);
+  return ffprobeVersionSchema.parse(JSON.parse(decodeText(ffprobeStout)));
 }
 
 // https://superuser.com/questions/543589/information-about-ffmpeg-command-line-options

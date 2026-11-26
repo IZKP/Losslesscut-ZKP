@@ -127,8 +127,8 @@ async function run() {
       autoAdvanceOnCurrentFileRemoved: false,
       enablePlaybackCopyFallback: false,
       enableUpdateCheck: false,
-      hideNotifications: true,
-      hideOsNotifications: true,
+      hideNotifications: 'all',
+      hideOsNotifications: 'all',
       playbackVolume: 0,
       simpleMode: false,
     };

@@ -157,7 +157,7 @@ export default ({ filePath }: { filePath: string | undefined }) => {
       if (videoRef.current !== video || video.paused || video.ended) return;
       playingRef.current = true;
       setPlaying(true);
-    }).catch((err) => {
+    }).catch((err: unknown) => {
       // Media-element errors are handled by App.onVideoError. Promise rejections here are commonly caused by a source swap or pause.
       console.warn('Playback start was interrupted', err);
     });

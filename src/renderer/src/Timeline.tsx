@@ -1,5 +1,5 @@
 import type {
-  MutableRefObject,
+  RefObject,
   CSSProperties,
   WheelEventHandler,
   MouseEventHandler,
@@ -234,7 +234,7 @@ function Timeline({
   playing: boolean;
   isFileOpened: boolean;
   onWheel: WheelEventHandler;
-  commandedTimeRef: MutableRefObject<number>;
+  commandedTimeRef: RefObject<number>;
   darkMode: boolean;
   setCutTime: UseSegments["setCutTime"];
   setHoveringTime: (time: number | undefined) => void;
@@ -246,6 +246,7 @@ function Timeline({
 
   const timelineScrollerRef = useRef<HTMLDivElement>(null);
   const timelineScrollerSkipEventRef = useRef<boolean>(false);
+  // eslint-disable-next-line @eslint-react/naming-convention-ref-name -- TODO fix (new rule in @mifi/lint-config)
   const timelineScrollerSkipEventDebounce = useRef<() => void>(undefined);
   const timelineWrapperRef = useRef<HTMLDivElement>(null);
 
@@ -949,7 +950,7 @@ function Timeline({
   );
 
   return (
-    // eslint-disable-next-line jsx-a11y/no-static-element-interactions,jsx-a11y/mouse-events-have-key-events
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions
     <div
       data-testid="timeline-panel"
       style={{

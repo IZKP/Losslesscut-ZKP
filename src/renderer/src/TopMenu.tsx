@@ -60,7 +60,7 @@ function TopMenu({
 
   const onOutFormatLockedClick = useCallback(() => setOutFormatLocked((v) => (v ? undefined : fileFormat)), [fileFormat, setOutFormatLocked]);
 
-  const showClearWorkingDirButton = !!customOutDir;
+  const showClearWorkingDirButton = Boolean(customOutDir);
 
   function renderFormatLock() {
     const Icon = outFormatLocked ? FaLock : FaUnlock;

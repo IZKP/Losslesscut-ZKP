@@ -5,19 +5,20 @@ import pMap from 'p-map';
 import invariant from 'tiny-invariant';
 import i18n from 'i18next';
 
-import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix, assertFileExists, isExecaError, getStdioString } from '../util';
+import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix, assertFileExists, decodeText, isExecaError, getStdioString } from '../util';
 import { isCuttingStart, isCuttingEnd, runFfmpegWithProgress, getFfCommandLine, getDuration, readSourceVideoCrop, createChaptersFromSegments, readFileFfprobeMeta, getExperimentalArgs, getVideoTimescaleArgs, logStdoutStderr, runFfmpegConcat, RefuseOverwriteError, runFfmpeg } from '../ffmpeg';
-import { getEffectiveAvoidNegativeTs, getKeyframeCutSeekCompensation, getMapStreamsArgs, getStreamIdsToCopy, isCopyingOnlyAudioStreams, isCropActive, isAspectRatioActive } from '../util/streams';
+import { flacEncodeArgs, getEffectiveAvoidNegativeTs, getKeyframeCutSeekCompensation, getMapStreamsArgs, getStreamIdsToCopy, isCopyingOnlyAudioStreams, isCropActive, isAspectRatioActive } from '../util/streams';
 import { needsSmartCut, getCodecParams } from '../smartcut';
 import { getGuaranteedSegments, isDurationValid } from '../segments';
 import type { FFprobeStream } from '../../../common/ffprobe';
 import type { AvoidNegativeTs, FfmpegHwAccel, Html5ifyMode, PreserveMetadata } from '../../../common/types';
-import { deleteDispositionValue, type AllFilesMeta, type Chapter, type CopyfileStreams, type LiteFFprobeStream, type OverlayCleanupSettings, type ParamsByFile, type SegmentToExport } from '../types';
+import { deleteDispositionValue } from '../types';
+import type { AllFilesMeta, Chapter, CopyfileStreams, LiteFFprobeStream, OverlayCleanupSettings, ParamsByFile, SegmentToExport } from '../types';
 import type { LossyMode } from '../../../main';
 import { UserFacingError } from '../../errors';
 import mainApi from '../mainApi';
 import { formatFfmpegNumber, getFixChannelLayoutFilter, getHwaccelArgs, hasCustomChannelLayout } from '../../../common/util';
-import { join, resolve, dirname } from '../util/path';
+import { join, resolve, dirname, extname } from '../util/path';
 
 const { writeFile, mkdir, access, constants: { W_OK } } = window.require('node:fs/promises');
 
@@ -133,7 +134,7 @@ function getOverlayCleanupFilter({ overlayCleanup, videoDimensions }: {
 }
 
 async function tryDeleteFiles(paths: string[]) {
-  return pMap(paths, (path) => unlinkWithRetry(path).catch((err) => console.error('Failed to delete', path, err)), { concurrency: 5 });
+  return pMap(paths, (path) => unlinkWithRetry(path).catch((err: unknown) => console.error('Failed to delete', path, err)), { concurrency: 5 });
 }
 
 export async function maybeMkDeepOutDir({ fileOutPath }: { outputDir: string, fileOutPath: string }) {
@@ -451,72 +452,69 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       for (const [fileId, { paramsByStream }] of paramsByFile.entries()) {
         for (const [streamId, streamParams] of paramsByStream.entries()) {
           const outputIndex = mapInputStreamIndexToOutputIndex(fileId, streamId);
-          if (outputIndex != null) {
-            const { disposition } = streamParams;
-            if (disposition != null) {
-              // "0" means delete the disposition for this stream
-              const dispositionArg = disposition === deleteDispositionValue ? '0' : disposition;
-              ret.push(`-disposition:${outputIndex}`, String(dispositionArg));
+          if (outputIndex == null) continue;
+
+          const { disposition } = streamParams;
+          if (disposition != null) {
+            // "0" means delete the disposition for this stream
+            const dispositionArg = disposition === deleteDispositionValue ? '0' : disposition;
+            ret.push(`-disposition:${outputIndex}`, String(dispositionArg));
+          }
+
+          const bitstreamFilters: string[] = [];
+          if (streamParams.bsfH264Mp4toannexb) bitstreamFilters.push('h264_mp4toannexb');
+          if (streamParams.bsfHevcMp4toannexb) bitstreamFilters.push('hevc_mp4toannexb');
+          if (streamParams.bsfHevcAudInsert) bitstreamFilters.push('hevc_metadata=aud=insert');
+
+          const getFileStreams = () => allFilesMeta[fileId]?.streams;
+          const getStream = () => getFileStreams()?.find((s) => s.index === streamId);
+
+          // Lossless crop via codec bitstream metadata (#643)
+          if (isCropActive(streamParams.crop)) {
+            const { left, right, top, bottom } = streamParams.crop;
+            // Look up codec_name from allFilesMeta to determine the correct bitstream filter
+            const streamInfo = getStream();
+            const codecName = streamInfo?.codec_name;
+
+            if (codecName === 'h264' || codecName === 'hevc') {
+              const existing = await readSourceVideoCrop(fileId, streamId, codecName);
+              const crop = addVideoCrops(existing, { left, right, top, bottom });
+              bitstreamFilters.push(`${codecName}_metadata=crop_left=${crop.left}:crop_right=${crop.right}:crop_top=${crop.top}:crop_bottom=${crop.bottom}`);
             }
+          }
 
-            const bitstreamFilters: string[] = [];
-            if (streamParams.bsfH264Mp4toannexb) bitstreamFilters.push('h264_mp4toannexb');
-            if (streamParams.bsfHevcMp4toannexb) bitstreamFilters.push('hevc_mp4toannexb');
-            if (streamParams.bsfHevcAudInsert) bitstreamFilters.push('hevc_metadata=aud=insert');
+          // Lossless aspect ratio (SAR) via codec bitstream metadata (#643)
+          if (isAspectRatioActive(streamParams.aspectRatio)) {
+            const { num, den } = streamParams.aspectRatio;
+            const streamInfo = getStream();
+            const codecName = streamInfo?.codec_name;
 
-            const getFileStreams = () => allFilesMeta[fileId]?.streams;
-            const getStream = () => getFileStreams()?.find((s) => s.index === streamId);
-
-            // Lossless crop via codec bitstream metadata (#643)
-            if (isCropActive(streamParams.crop)) {
-              const { left, right, top, bottom } = streamParams.crop;
-              // Look up codec_name from allFilesMeta to determine the correct bitstream filter
-              const streamInfo = getStream();
-              const codecName = streamInfo?.codec_name;
-
-              const sourceCrop = codecName === 'h264' || codecName === 'hevc' ? await readSourceVideoCrop(fileId, streamId, codecName) : { left: 0, right: 0, top: 0, bottom: 0 };
-              const crop = addVideoCrops(sourceCrop, { left, right, top, bottom });
-              const cropParams = `crop_left=${crop.left}:crop_right=${crop.right}:crop_top=${crop.top}:crop_bottom=${crop.bottom}`;
-              if (codecName === 'h264') {
-                bitstreamFilters.push(`h264_metadata=${cropParams}`);
-              } else if (codecName === 'hevc') {
-                bitstreamFilters.push(`hevc_metadata=${cropParams}`);
-              }
+            if (codecName === 'h264') {
+              bitstreamFilters.push(`h264_metadata=sample_aspect_ratio=${num}/${den}`);
+            } else if (codecName === 'hevc') {
+              bitstreamFilters.push(`hevc_metadata=sample_aspect_ratio=${num}/${den}`);
+            } else {
+              // For non-H264/HEVC codecs, use container-level -aspect flag
+              ret.push(`-aspect:${outputIndex}`, `${num}:${den}`);
             }
-
-            // Lossless aspect ratio (SAR) via codec bitstream metadata (#643)
-            if (isAspectRatioActive(streamParams.aspectRatio)) {
-              const { num, den } = streamParams.aspectRatio;
-              const streamInfo = getStream();
-              const codecName = streamInfo?.codec_name;
-
-              if (codecName === 'h264') {
-                bitstreamFilters.push(`h264_metadata=sample_aspect_ratio=${num}/${den}`);
-              } else if (codecName === 'hevc') {
-                bitstreamFilters.push(`hevc_metadata=sample_aspect_ratio=${num}/${den}`);
-              } else {
-                // Other codecs use display aspect ratio at the container level.
-                ret.push(`-aspect:${outputIndex}`, `${num}:${den}`);
-              }
-              if ((codecName === 'h264' || codecName === 'hevc') && streamInfo?.width && streamInfo.height) {
-                // Keep container SAR consistent with SPS SAR; muxers still use the input dimensions.
-                ret.push(`-aspect:${outputIndex}`, `${streamInfo.width * num}:${streamInfo.height * den}`);
-              }
+            if ((codecName === 'h264' || codecName === 'hevc') && streamInfo?.width && streamInfo.height) {
+              // The muxer uses the input dimensions, so also update the container aspect.
+              ret.push(`-aspect:${outputIndex}`, `${streamInfo.width * num}:${streamInfo.height * den}`);
             }
+          }
 
-            if (bitstreamFilters.length > 0) {
-              ret.push(`-bsf:${outputIndex}`, bitstreamFilters.join(','));
-            }
+          if (bitstreamFilters.length > 0) {
+            ret.push(`-bsf:${outputIndex}`, bitstreamFilters.join(','));
+          }
 
-            if (streamParams.tag != null) {
-              ret.push(`-tag:${outputIndex}`, streamParams.tag);
-            }
+          if (streamParams.tag != null) {
+            ret.push(`-tag:${outputIndex}`, streamParams.tag);
+          }
 
-            // custom stream metadata
-            if (streamParams.metadata != null) {
-              for (const [tag, value] of Object.entries(streamParams.metadata)) {
-                ret.push(`-metadata:s:${outputIndex}`, `${tag}=${value}`);
-              }
+          // custom stream metadata
+          if (streamParams.metadata != null) {
+            for (const [tag, value] of Object.entries(streamParams.metadata)) {
+              ret.push(`-metadata:s:${outputIndex}`, `${tag}=${value}`);
             }
           }
         }
@@ -761,7 +759,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         streamIds: streamsToCopyFromMainFile.filter((stream) => stream.index === videoStream.index || stream.codec_type !== 'video').map((stream) => stream.index),
       }];
 
-      // eslint-disable-next-line no-shadow
+      // eslint-disable-next-line no-shadow, unicorn-js/no-unnecessary-parameters -- TODO fix (new rule in @mifi/lint-config)
       async function cutEncodeSmartPartWrapper({ cutFrom, cutTo, outPath }: { cutFrom: number, cutTo: number, outPath: string }) {
         if (await shouldSkipExistingFile(outPath)) return;
         invariant(videoCodec != null);
@@ -891,7 +889,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       // This is just a fast way of generating an empty dummy file
       '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
       '-t', String(duration),
-      '-acodec', 'flac',
+      ...flacEncodeArgs,
       '-y', outPath,
     ];
 
@@ -943,6 +941,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     // h264/aac_at: No licensing when using HW encoder (Video/Audio Toolbox on Mac)
     // https://github.com/mifi/lossless-cut/issues/372#issuecomment-810766512
 
+    // eslint-disable-next-line @typescript-eslint/switch-exhaustiveness-check -- TODO fix (new rule in @mifi/lint-config)
     switch (video) {
       case 'hq': {
         // eslint-disable-next-line unicorn/prefer-ternary
@@ -981,13 +980,14 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
       }
     }
 
+    // eslint-disable-next-line @typescript-eslint/switch-exhaustiveness-check -- TODO fix (new rule in @mifi/lint-config)
     switch (audio) {
       case 'hq': {
         // eslint-disable-next-line unicorn/prefer-ternary
         if (isMac) {
           audioArgs = ['-acodec', 'aac_at', '-b:a', '192k'];
         } else {
-          audioArgs = ['-acodec', 'flac'];
+          audioArgs = [...flacEncodeArgs];
         }
         break;
       }
@@ -996,7 +996,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         if (isMac) {
           audioArgs = ['-acodec', 'aac_at', '-ar', '44100', '-ac', '2', '-b:a', '96k'];
         } else {
-          audioArgs = ['-acodec', 'flac', '-ar', '11025', '-ac', '2'];
+          audioArgs = [...flacEncodeArgs, '-ar', '11025', '-ac', '2'];
         }
         break;
       }
@@ -1044,7 +1044,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     appendFfmpegCommandLog(ffmpegArgs);
     const { stdout } = await runFfmpegWithProgress({ ffmpegArgs, duration, onProgress });
 
-    console.log(new TextDecoder().decode(stdout));
+    console.log(decodeText(stdout));
 
     invariant(outPath != null);
     await transferTimestamps({ inPath: filePathArg, outPath, duration, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart });
@@ -1185,7 +1185,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
 
     appendFfmpegCommandLog(ffmpegArgs);
     const { stdout } = await runFfmpeg(ffmpegArgs);
-    console.log(new TextDecoder().decode(stdout));
+    console.log(decodeText(stdout));
 
     return outPaths;
   }, [appendFfmpegCommandLog, enableOverwriteOutput, filePath]);
@@ -1199,9 +1199,12 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     console.log('Extracting', streams.length, 'attachment streams');
 
     let streamArgs: string[] = [];
-    const outPaths = await pMap(streams, async ({ index, codec_name: codec, codec_type: type }) => {
-      const ext = codec || 'bin';
-      const outPath = getSuffixedOutPath({ customOutDir, filePath, nameSuffix: `stream-${index}-${type}-${codec}.${ext}` });
+    const outPaths = await pMap(streams, async ({ index, codec_name: codec, codec_type: type, tags }) => {
+      // Attachments like XML files have no codec_name, so take the extension from the attachment's file name
+      // (it comes from the file, so only accept a plain extension, e.g. not `tt:f` on Windows)
+      const nameExt = extname(tags?.['filename'] ?? '').slice(1).toLowerCase();
+      const ext = codec || (/^[\da-z]{1,10}$/.test(nameExt) ? nameExt : 'bin');
+      const outPath = getSuffixedOutPath({ customOutDir, filePath, nameSuffix: `stream-${index}-${type}${codec ? `-${codec}` : ''}.${ext}` });
       invariant(outPath != null);
       if (!enableOverwriteOutput && await mainApi.pathExists(outPath)) throw new RefuseOverwriteError();
 
@@ -1223,7 +1226,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     try {
       appendFfmpegCommandLog(ffmpegArgs);
       const { stdout } = await runFfmpeg(ffmpegArgs);
-      console.log(new TextDecoder().decode(stdout));
+      console.log(decodeText(stdout));
     } catch (err) {
       // Unfortunately ffmpeg will exit with code 1 even though it's a success
       // Note: This is kind of hacky:

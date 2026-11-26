@@ -5,7 +5,10 @@ export function getPreviewContentRect(box: { width: number, height: number }, im
   const sx = box.width / image.width;
   const sy = box.height / image.height;
   const contain = Math.min(sx, sy);
-  const scale = fit === 'cover' ? Math.max(sx, sy) : fit === 'none' ? 1 : fit === 'scale-down' ? Math.min(1, contain) : contain;
+  let scale = contain;
+  if (fit === 'cover') scale = Math.max(sx, sy);
+  else if (fit === 'none') scale = 1;
+  else if (fit === 'scale-down') scale = Math.min(1, contain);
   const width = fit === 'fill' ? box.width : image.width * scale;
   const height = fit === 'fill' ? box.height : image.height * scale;
   return { left: (box.width - width) / 2, top: (box.height - height) / 2, width, height };
