@@ -34,6 +34,7 @@ import type { LossyMode } from '../../../main';
 import AnimatedTr from './AnimatedTr';
 import OutDirSelector from './OutDirSelector';
 import mainApi from '../mainApi';
+import { troubleshootingUrl } from '../../../common/constants';
 
 
 const adjustCutFromValues = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -131,6 +132,7 @@ function ExportConfirm({
   currentSegIndexSafe,
   segmentsOrInverse,
   mainCopiedThumbnailStreams,
+  hvc1NeededStreams,
   needSmartCut,
   isEncoding,
   encBitrate,
@@ -163,6 +165,7 @@ function ExportConfirm({
   currentSegIndexSafe: number,
   segmentsOrInverse: UseSegments['segmentsOrInverse'],
   mainCopiedThumbnailStreams: FFprobeStream[],
+  hvc1NeededStreams: FFprobeStream[],
   needSmartCut: boolean,
   isEncoding: boolean,
   encBitrate: number | undefined,
@@ -229,7 +232,7 @@ function ExportConfirm({
       overwriteOutput: enableOverwriteOutput ? { text: t('Existing files will be overwritten without warning!') } : undefined,
     };
 
-    const generic: { warning?: true, text: string }[] = [];
+    const generic: GenericNotice[] = [];
 
     if (simpleMode) {
       generic.push({ text: t('You are in simple mode, meaning some functionality has been simplified or hidden.') });
@@ -239,12 +242,21 @@ function ExportConfirm({
       generic.push({ text: t('Exporting whole file without cutting, because there are no segments to export.') });
     }
 
-    // https://github.com/mifi/lossless-cut/issues/1809
-    if (areWeCutting && outFormat === 'flac') {
-      generic.push({ warning: true, text: t('There is a known issue in FFmpeg with cutting FLAC files. The file will be re-encoded, which is still lossless, but the export may be slower.') });
+    if (hvc1NeededStreams.length > 0) {
+      generic.push({ warning: true, text: t('Track {{trackNumbers}} is HEVC without the "{{tag}}" codec tag, so it may not play on Apple devices (QuickTime, Safari, iOS). You can set the tag in the track editor.', { trackNumbers: hvc1NeededStreams.map((s) => s.index + 1).join(', '), tag: 'hvc1' }) });
     }
-    if (areWeCutting && outputPlaybackRate !== 1) {
-      generic.push({ warning: true, text: t('Adjusting the output FPS and cutting at the same time will cause incorrect cuts. Consider instead doing it in two separate steps.') });
+
+    if (areWeCutting) {
+      // https://github.com/mifi/lossless-cut/issues/1809
+      if (outFormat === 'flac') {
+        generic.push({ text: t('There is a known issue in FFmpeg with cutting FLAC files. The file will be re-encoded, which is still lossless, but the export may be slower.') });
+      }
+      if (outputPlaybackRate !== 1) {
+        generic.push({ warning: true, text: t('Adjusting the output FPS and cutting at the same time will cause incorrect cuts. Consider instead doing it in two separate steps.') });
+      }
+      if (keyframesEnabled && haveSegmentWithProblematicKeyframe) {
+        generic.push({ warning: true, text: t('A segment may result in an unexpectedly long output file length after exporting, because your video file doesn\'t have any keyframes near the start time of the segment you\'re trying to cut.'), url: troubleshootingUrl });
+      }
     }
 
     return {
@@ -252,7 +264,7 @@ function ExportConfirm({
       specific,
       totalNum: generic.filter((n) => n.warning).length + Object.values(specific).filter((n) => n != null && n.warning).length,
     };
-  }, [effectiveExportMode, areWeCuttingProblematicStreams, mainCopiedThumbnailStreams, isMov, isIpod, movFastStart, t, preserveMovData, areWeCutting, needSmartCut, isEncoding, keyframeCut, enableOverwriteOutput, simpleMode, keyframesEnabled, willMerge, avoidNegativeTs, outFormat, outputPlaybackRate, haveSegmentWithProblematicKeyframe]);
+  }, [effectiveExportMode, areWeCuttingProblematicStreams, mainCopiedThumbnailStreams, isMov, isIpod, movFastStart, t, preserveMovData, areWeCutting, needSmartCut, isEncoding, keyframeCut, enableOverwriteOutput, simpleMode, willMerge, avoidNegativeTs, outFormat, outputPlaybackRate, keyframesEnabled, haveSegmentWithProblematicKeyframe, hvc1NeededStreams]);
 
   const exportModeDescription = useMemo(() => ({
     segments_to_chapters: t('Don\'t cut the file, but instead export an unmodified original which has chapters generated from segments'),

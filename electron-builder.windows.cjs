@@ -6,9 +6,10 @@ const { build } = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8
 
 module.exports = {
   ...build,
-  productName: 'LosslessCut ZKP Upstream Test',
-  appId: 'com.zkp.losslesscut.upstreamtest',
-  extraMetadata: { productName: 'LosslessCut ZKP Upstream Test', version: '3.69.0-zkp.upstream-test.2' },
-  appx: { ...build.appx, applicationId: 'LosslessCutZKPUpstreamTest', identityName: 'zkp.losslesscut.zkp.upstreamtest' },
-  directories: { ...build.directories, output: '../windows-test-build' },
+  productName: 'LosslessCut ZKP 3.70 Test',
+  appId: 'com.zkp.losslesscut.test370',
+  extraMetadata: { productName: 'LosslessCut ZKP 3.70 Test', version: '3.70.2-zkp.upstream-test.1' },
+  appx: { ...build.appx, applicationId: 'LosslessCutZKPTest370', identityName: 'zkp.losslesscut.zkp.test370' },
+  win: { ...build.win, fileAssociations: [] },
+  directories: { ...build.directories, output: '../windows-370-test-build' },
 };

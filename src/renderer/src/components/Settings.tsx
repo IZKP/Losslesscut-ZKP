@@ -76,7 +76,7 @@ function Settings({
 }) {
   const { t } = useTranslation();
 
-  const { customOutDir, changeOutDir, keyframeCut, toggleKeyframeCut, timecodeFormat, setTimecodeFormat, invertCutSegments, setInvertCutSegments, askBeforeClose, setAskBeforeClose, enableImportChapters, setEnableImportChapters, enableAskForFileOpenAction, setEnableAskForFileOpenAction, autoPlayNextFolderPlaylistFile, setAutoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, setAutoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, setEnablePlaybackCopyFallback, playbackBufferCount, setPlaybackBufferCount, playbackBufferBudgetMb, setPlaybackBufferBudgetMb, autoSaveProjectFile, setAutoSaveProjectFile, invertTimelineScroll, setInvertTimelineScroll, language, setLanguage, hideNotifications, setHideNotifications, hideOsNotifications, setHideOsNotifications, autoLoadTimecode, setAutoLoadTimecode, enableAutoHtml5ify, setEnableAutoHtml5ify, customFfPath, setCustomFfPath, storeProjectInWorkingDir, mouseWheelZoomModifierKey, setMouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, setMouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, setMouseWheelKeyframeSeekModifierKey, segmentMouseModifierKey, setSegmentMouseModifierKey, captureFrameMethod, setCaptureFrameMethod, captureFrameQuality, setCaptureFrameQuality, captureFrameFileNameFormat, setCaptureFrameFileNameFormat, enableNativeHevc, setEnableNativeHevc, ffmpegHwaccel, setFfmpegHwaccel, ffmpegPreviewEncoder, setFfmpegPreviewEncoder, enableUpdateCheck, setEnableUpdateCheck, allowMultipleInstances, setAllowMultipleInstances, preferStrongColors, setPreferStrongColors, treatInputFileModifiedTimeAsStart, setTreatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, setTreatOutputFileModifiedTimeAsStart, exportConfirmEnabled, toggleExportConfirmEnabled, storeWindowBounds, setStoreWindowBounds, reducedMotion, setReducedMotion } = useUserSettings();
+  const { customOutDir, changeOutDir, keyframeCut, toggleKeyframeCut, timecodeFormat, setTimecodeFormat, invertCutSegments, setInvertCutSegments, askBeforeClose, setAskBeforeClose, enableImportChapters, setEnableImportChapters, enableAskForFileOpenAction, setEnableAskForFileOpenAction, autoPlayNextFolderPlaylistFile, setAutoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, setAutoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, setEnablePlaybackCopyFallback, playbackBufferCount, setPlaybackBufferCount, playbackBufferBudgetMb, setPlaybackBufferBudgetMb, autoSaveProjectFile, setAutoSaveProjectFile, invertTimelineScroll, setInvertTimelineScroll, language, setLanguage, hideNotifications, setHideNotifications, hideOsNotifications, setHideOsNotifications, autoLoadTimecode, setAutoLoadTimecode, enableAutoHtml5ify, setEnableAutoHtml5ify, customFfPath, setCustomFfPath, storeProjectInWorkingDir, mouseWheelZoomModifierKey, setMouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, setMouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, setMouseWheelKeyframeSeekModifierKey, segmentMouseModifierKey, setSegmentMouseModifierKey, captureFrameMethod, setCaptureFrameMethod, captureFrameQuality, setCaptureFrameQuality, captureFrameFileNameFormat, setCaptureFrameFileNameFormat, enableNativeHevc, setEnableNativeHevc, ffmpegHwaccel, setFfmpegHwaccel, ffmpegPreviewEncoder, setFfmpegPreviewEncoder, enableUpdateCheck, setEnableUpdateCheck, allowMultipleInstances, setAllowMultipleInstances, preferStrongColors, setPreferStrongColors, theme, setTheme, videoFit, setVideoFit, treatInputFileModifiedTimeAsStart, setTreatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, setTreatOutputFileModifiedTimeAsStart, exportConfirmEnabled, toggleExportConfirmEnabled, storeWindowBounds, setStoreWindowBounds, reducedMotion, setReducedMotion } = useUserSettings();
 
   const onLangChange = useCallback<ChangeEventHandler<HTMLSelectElement>>((e) => {
     const { value } = e.target;
@@ -564,6 +564,30 @@ function Settings({
             <KeyCell>{t('Try to automatically convert to supported format when opening unsupported file?')}</KeyCell>
             <td>
               <Switch checked={enableAutoHtml5ify} onCheckedChange={setEnableAutoHtml5ify} />
+            </td>
+          </Row>
+        )}
+
+        <Row>
+          <KeyCell>{t('Theme')}</KeyCell>
+          <td>
+            <Select value={theme} onChange={(e) => setTheme(e.target.value as Config['theme'])}>
+              {Object.entries({ system: t('System default'), dark: t('Dark'), light: t('Light') } satisfies Record<Config['theme'], string>).map(([key, value]) => (
+                <option key={key} value={key}>{value}</option>
+              ))}
+            </Select>
+          </td>
+        </Row>
+
+        {showAdvancedSettings && (
+          <Row>
+            <KeyCell>{t('Video preview scaling')}</KeyCell>
+            <td>
+              <Select value={videoFit} onChange={(e) => setVideoFit(e.target.value as Config['videoFit'])}>
+                {Object.entries({ contain: t('Fit to window'), 'scale-down': t('Fit to window, but don\'t enlarge'), cover: t('Fill window (crop)'), fill: t('Stretch to window'), none: t('Original size') } satisfies Record<Config['videoFit'], string>).map(([key, value]) => (
+                  <option key={key} value={key}>{value}</option>
+                ))}
+              </Select>
             </td>
           </Row>
         )}

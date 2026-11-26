@@ -5,11 +5,12 @@ process.traceProcessWarnings = true;
 // eslint-disable-next-line import/no-extraneous-dependencies
 import electron, { BrowserWindow, type BrowserWindowConstructorOptions, nativeTheme, shell, app, ipcMain, protocol, Notification, type NotificationConstructorOptions } from 'electron';
 import i18n from 'i18next';
-import debounce from 'lodash.debounce/index.js';
+// eslint-disable-next-line import/no-extraneous-dependencies
+import debounce from 'lodash/debounce.js';
 import yargsParser from 'yargs-parser';
 import JSON5 from 'json5';
 import remote from '@electron/remote/main/index.js';
-import { stat, open, rm, readdir, type FileHandle } from 'node:fs/promises';
+import { readFile, stat, open, rm, readdir, type FileHandle } from 'node:fs/promises';
 import assert from 'node:assert';
 import timers from 'node:timers/promises';
 import { join, basename, extname } from 'node:path';
@@ -20,9 +21,9 @@ import electronUnhandled from 'electron-unhandled';
 import { fileTypeFromFile } from 'file-type';
 import type { Asyncify } from 'type-fest';
 // eslint-disable-next-line import/no-extraneous-dependencies
-import { installExtension, REACT_DEVELOPER_TOOLS } from 'electron-devtools-installer';
+import { downloadChromeExtension } from 'electron-devtools-installer/dist/downloadChromeExtension.js';
 
-import { isIntegrationTestBuild } from './testProfile.js';
+import { isIntegrationTestBuild, testProductName } from './testProfile.js';
 import { appEventSchema, createAppEventBus, type AppEvent } from './appEvents.js';
 import { readCodMarkers, updateCodMarkers } from './codMarkerStore.js';
 import { createFileRangeBody } from './playbackRange.js';
@@ -30,7 +31,7 @@ import { createFileRangeBody } from './playbackRange.js';
 import logger, { logFilePath } from './logger.js';
 import menu from './menu.js';
 import * as configStore from './configStore.js';
-import { isLinux, isWindows, isMac, platform, arch, pathExists } from './util.js';
+import { isLinux, isWindows, isMac, platform, arch, pathExists, resolveCliFileArgs, parseCliKeyboardActionArgs, parseSettingsJson } from './util.js';
 import { appName } from './common.js';
 import attachContextMenu from './contextMenu.js';
 import HttpServer from './httpServer.js';
@@ -40,14 +41,14 @@ import { getAboutPanelOptions } from './aboutPanel.js';
 import { checkNewVersion } from './updateChecker.js';
 import * as i18nCommon from './i18nCommon.js';
 import './i18n.js';
-import type { ApiActionRequest } from '../common/types.js';
+import type { ApiActionRequest, Config } from '../common/types.js';
 import * as ffmpeg from './ffmpeg.js';
 import * as compatPlayer from './compatPlayer.js';
 import { downloadMediaUrl } from './ffmpeg.js';
 import { isAllowedExternalUrl } from './externalUrls.js';
 import { hasDisabledNetworking, setDisableNetworking } from './networking.js';
 
-const windowsAppUserModelId = isIntegrationTestBuild ? 'com.zkp.losslesscut.upstreamtest' : 'com.zkp.losslesscut';
+const windowsAppUserModelId = isIntegrationTestBuild ? 'com.zkp.losslesscut.test370' : 'com.zkp.losslesscut';
 const legacyPlaybackCacheDirName = 'LosslessCut-ZKP-playback-cache';
 const playbackStreamScheme = 'llc-media';
 
@@ -71,6 +72,9 @@ electronUnhandled({ showDialog: !process.argv.includes('--diagnostic-headless'),
 // https://peter.sh/experiments/chromium-command-line-switches/
 // https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/platform/runtime_enabled_features.json5
 app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
+// OS media keys / media session don't work properly with our player (play only a single frame), so disable them https://github.com/mifi/lossless-cut/issues/3028
+// appendSwitch replaces any existing value, e.g. one passed on the command line, so keep it
+app.commandLine.appendSwitch('disable-features', [app.commandLine.getSwitchValue('disable-features'), 'HardwareMediaKeyHandling', 'MediaSessionService'].filter(Boolean).join(','));
 protocol.registerSchemesAsPrivileged([{
   scheme: playbackStreamScheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
@@ -79,7 +83,7 @@ protocol.registerSchemesAsPrivileged([{
 remote.initialize();
 
 
-app.name = isIntegrationTestBuild ? `${appName} Upstream Test` : appName;
+app.name = isIntegrationTestBuild ? testProductName : appName;
 
 if (isWindows) {
   // in order to set the title on OS notifications on Windows, this needs to be set to app.name
@@ -263,6 +267,16 @@ const openFiles = (paths: string[]) => mainWindow!.webContents.send('openFiles',
 let apiActionRequestsId = 0;
 const apiActionRequests = new Map<number, (error?: string) => void>();
 
+// Not using installExtension from electron-devtools-installer because it calls deprecated Electron session APIs
+async function installReactDevTools() {
+  const id = 'fmkadmapgofadopljbjfkapdkoienihi';
+  let extensionFolder = await downloadChromeExtension(id);
+  // The downloaded copy is cached forever, so replace it if it's an old Manifest V2 build
+  const { manifest_version: manifestVersion } = JSON.parse(await readFile(join(extensionFolder, 'manifest.json'), 'utf8'));
+  if (manifestVersion < 3) extensionFolder = await downloadChromeExtension(id, { forceDownload: true });
+  return electron.session.defaultSession.extensions.loadExtension(extensionFolder);
+}
+
 async function sendApiAction(action: string, args?: unknown[]) {
   if (mainWindow == null || !rendererReady) throw new Error('The player is not ready');
   const id = apiActionRequestsId++;
@@ -309,12 +323,9 @@ function getSavedBounds() {
   };
 }
 
-function createWindow() {
-  const darkMode = configStore.get('darkMode');
-  // todo follow darkMode setting when user switches
-  // https://www.electronjs.org/docs/latest/tutorial/dark-mode
-  if (darkMode) nativeTheme.themeSource = 'dark';
+const getBackgroundColor = () => (nativeTheme.shouldUseDarkColors ? '#333' : '#fff');
 
+function createWindow() {
   const savedBounds = getSavedBounds();
   const icon = isWindows ? join(process.resourcesPath, 'app.ico') : undefined;
 
@@ -330,7 +341,7 @@ function createWindow() {
       backgroundThrottling: !diagnosticHeadless,
       preload: fileURLToPath(new URL('../preload/index.cjs', import.meta.url)),
     },
-    backgroundColor: darkMode ? '#333' : '#fff',
+    backgroundColor: getBackgroundColor(),
     show: !diagnosticHeadless,
     focusable: !diagnosticHeadless,
     skipTaskbar: diagnosticHeadless,
@@ -445,7 +456,7 @@ function parseCliArgs(rawArgv = process.argv) {
 
   return yargsParser(argsWithoutAppName, {
     boolean: ['disable-networking', 'diagnostic-headless'],
-    string: ['settings-json', 'config-dir', 'lossy-mode'],
+    string: ['settings-json', 'config-dir', 'lossy-mode', 'keyboard-action'],
   });
 }
 
@@ -505,21 +516,28 @@ async function init() {
     // However when users start your app in command line, the system's single instance mechanism will be bypassed, and you have to use this method to ensure single instance.
     // This can be tested with one terminal: npx electron .
     // and another terminal: npx electron . path/to/file.mp4
-    app.on('second-instance', (_event, _commandLine, _workingDirectory, additionalData) => {
+    app.on('second-instance', (_event, _commandLine, workingDirectory, additionalData) => {
       // Someone tried to run a second instance, we should focus our window.
       if (mainWindow) {
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.focus();
       }
 
-      if (!(additionalData != null && typeof additionalData === 'object' && 'argv' in additionalData) || !Array.isArray(additionalData.argv)) return;
+      const parsedAdditionalData = z.object({ argv: z.string().array() }).safeParse(additionalData);
+      if (!parsedAdditionalData.success) return;
 
-      const argv2 = parseCliArgs(additionalData.argv);
+      const argv2 = parseCliArgs(parsedAdditionalData.data.argv);
 
       logger.info('second-instance', argv2);
 
-      if (argv2._ && argv2._.length > 0) openFilesEventually(argv2._.map(String));
-      else if (argv2['keyboardAction']) sendApiAction(argv2['keyboardAction']);
+      const { keyboardAction } = argv2;
+      if (keyboardAction) {
+        try {
+          void sendApiAction(keyboardAction, parseCliKeyboardActionArgs(keyboardAction, argv2._, workingDirectory)).catch((err) => logger.error('Keyboard action failed', err));
+        } catch (err) {
+          logger.error('Invalid --keyboard-action arguments', err);
+        }
+      } else if (argv2._ && argv2._.length > 0) openFilesEventually(resolveCliFileArgs(argv2._.map(String), workingDirectory));
     });
 
     // Quit when all windows are closed.
@@ -619,10 +637,17 @@ async function init() {
     await readyPromise;
     protocol.handle(playbackStreamScheme, handlePlaybackStreamRequest);
 
+    // https://www.electronjs.org/docs/latest/tutorial/dark-mode
+    // also affects what `prefers-color-scheme` reports in the renderer
+    nativeTheme.themeSource = configStore.get('theme');
+    configStore.onDidChange('theme', (theme) => { nativeTheme.themeSource = theme; });
+    nativeTheme.on('updated', () => mainWindow?.setBackgroundColor(getBackgroundColor()));
+
     logger.info('CLI arguments', argv);
+    if (argv['keyboardAction']) logger.warn('--keyboard-action only works with an already running instance (and "Allow multiple instances" disabled), ignoring it and its arguments');
     // Only if no files to open already (open-file might have already added some files)
-    if (filesToOpen.length === 0) filesToOpen = argv._.map(String);
-    if (!diagnosticHeadless && filesToOpen.length === 0) {
+    else if (filesToOpen.length === 0) filesToOpen = argv._.map(String);
+    if (!argv['keyboardAction'] && !diagnosticHeadless && filesToOpen.length === 0) {
       const lastOpenedMediaFilePath = configStore.get('lastOpenedMediaFilePath');
       if (lastOpenedMediaFilePath != null && await pathExists(lastOpenedMediaFilePath)) filesToOpen = [lastOpenedMediaFilePath];
     }
@@ -632,10 +657,9 @@ async function init() {
 
     if (settingsJson != null) {
       logger.info('initializing settings', settingsJson);
-      Object.entries(JSON5.parse(settingsJson)).forEach(([key, value]) => {
-        // @ts-expect-error todo use zod?
-        configStore.set(key, value);
-      });
+      const settings = parseSettingsJson(settingsJson);
+      if (settings.success) Object.entries(settings.data).forEach(([key, value]) => configStore.set(key as keyof Config, value));
+      else logger.error('Invalid --settings-json, ignoring it', z.prettifyError(settings.error));
     }
 
     const { httpApi } = argv;
@@ -650,7 +674,7 @@ async function init() {
 
     if (isDev && !diagnosticHeadless) {
       // eslint-disable-next-line @typescript-eslint/no-var-requires,global-require,import/no-extraneous-dependencies
-      installExtension(REACT_DEVELOPER_TOOLS)
+      installReactDevTools()
         .then((extension) => logger.info('Added Extension', extension.name))
         .catch((err: unknown) => logger.error('Failed to add extension', err));
     }

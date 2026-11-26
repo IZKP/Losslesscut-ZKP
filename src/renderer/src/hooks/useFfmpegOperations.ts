@@ -5,9 +5,9 @@ import pMap from 'p-map';
 import invariant from 'tiny-invariant';
 import i18n from 'i18next';
 
-import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix, assertFileExists } from '../util';
+import { getSuffixedOutPath, transferTimestamps, getOutFileExtension, getOutDir, getHtml5ifiedPath, unlinkWithRetry, getFrameDuration, isMac, html5ifiedPrefix, html5dummySuffix, assertFileExists, isExecaError, getStdioString } from '../util';
 import { isCuttingStart, isCuttingEnd, runFfmpegWithProgress, getFfCommandLine, getDuration, readSourceVideoCrop, createChaptersFromSegments, readFileFfprobeMeta, getExperimentalArgs, getVideoTimescaleArgs, logStdoutStderr, runFfmpegConcat, RefuseOverwriteError, runFfmpeg } from '../ffmpeg';
-import { getEffectiveAvoidNegativeTs, getMapStreamsArgs, getStreamIdsToCopy, isCopyingOnlyAudioStreams } from '../util/streams';
+import { getEffectiveAvoidNegativeTs, getKeyframeCutSeekCompensation, getMapStreamsArgs, getStreamIdsToCopy, isCopyingOnlyAudioStreams, isCropActive, isAspectRatioActive } from '../util/streams';
 import { needsSmartCut, getCodecParams } from '../smartcut';
 import { getGuaranteedSegments, isDurationValid } from '../segments';
 import type { FFprobeStream } from '../../../common/ffprobe';
@@ -17,8 +17,8 @@ import type { LossyMode } from '../../../main';
 import { UserFacingError } from '../../errors';
 import mainApi from '../mainApi';
 import { formatFfmpegNumber, getFixChannelLayoutFilter, getHwaccelArgs, hasCustomChannelLayout } from '../../../common/util';
+import { join, resolve, dirname } from '../util/path';
 
-const { join, resolve, dirname } = window.require('node:path');
 const { writeFile, mkdir, access, constants: { W_OK } } = window.require('node:fs/promises');
 
 
@@ -342,14 +342,22 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     const areWeCutting = cuttingStart || cuttingEnd;
     if (areWeCutting) console.log('Cutting from', cuttingStart ? `${cutFrom} (${cutFromWithAdjustment} adjusted ${cutFromAdjustmentFrames} frames)` : 'start', 'to', cuttingEnd ? `${cutTo} (adjusted ${cutToAdjustmentFrames} frames)` : 'end');
 
-    let cutDuration = cutToWithAdjustment - cutFromWithAdjustment;
-    if (detectedFps != null) cutDuration = Math.max(cutDuration, frameDuration); // ensure at least one frame duration
-
-    // Don't cut if not needed: https://github.com/mifi/lossless-cut/issues/50
-    const cutFromArgs = cuttingStart ? ['-ss', formatFfmpegNumber(cutFromWithAdjustment)] : [];
-    const cutToArgs = cuttingEnd ? ['-t', formatFfmpegNumber(cutDuration)] : [];
+    // ensure at least one frame duration (ffmpeg >= 8.1 rejects a negative `-t`, e.g. with cut from/to adjustment on a short segment)
+    const cutDuration = Math.max(cutToWithAdjustment - cutFromWithAdjustment, frameDuration);
 
     const copyFileStreamsFiltered = copyFileStreams.filter(({ streamIds }) => streamIds.length > 0);
+
+    // Undo ffmpeg's earlier seek for Matroska with B-frames, so the cut doesn't start one keyframe too early (#1216)
+    // `-itsoffset` keeps the output's zero point (and so `-t`) at the original cut start. Only for a single input with `-ss` before `-i`.
+    const singleInputMeta = copyFileStreamsFiltered.length === 1 ? allFilesMeta[copyFileStreamsFiltered[0]!.path] : undefined;
+    const seekCompensation = ssBeforeInput && cuttingStart && singleInputMeta != null
+      ? getKeyframeCutSeekCompensation({ formatName: singleInputMeta.format.format_name, streams: singleInputMeta.streams, cutFrom: cutFromWithAdjustment })
+      : 0;
+
+    // Don't cut if not needed: https://github.com/mifi/lossless-cut/issues/50
+    const cutFromArgs = cuttingStart ? ['-ss', formatFfmpegNumber(cutFromWithAdjustment + seekCompensation)] : [];
+    const seekCompensationArgs = seekCompensation > 0 ? ['-itsoffset', formatFfmpegNumber(seekCompensation)] : [];
+    const cutToArgs = cuttingEnd ? ['-t', formatFfmpegNumber(cutDuration)] : [];
 
     // remove -avoid_negative_ts make_zero when not cutting start (no -ss), or else some videos get blank first frame in QuickLook
     // note: `make_zero`/`make_non_negative` get downgraded to `auto` when copying a cover art stream, or else the
@@ -382,7 +390,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         ];
       })
       : [
-        ...(ssBeforeInput ? cutFromArgs : []),
+        ...(ssBeforeInput ? [...cutFromArgs, ...seekCompensationArgs] : []),
         '-i', copyFileStreamsFiltered[0]!.path,
         ...(!ssBeforeInput ? cutFromArgs : []),
         ...cutToArgs,
@@ -460,43 +468,39 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
             const getStream = () => getFileStreams()?.find((s) => s.index === streamId);
 
             // Lossless crop via codec bitstream metadata (#643)
-            if (streamParams.crop) {
+            if (isCropActive(streamParams.crop)) {
               const { left, right, top, bottom } = streamParams.crop;
-              if (left > 0 || right > 0 || top > 0 || bottom > 0) {
-                // Look up codec_name from allFilesMeta to determine the correct bitstream filter
-                const streamInfo = getStream();
-                const codecName = streamInfo?.codec_name;
+              // Look up codec_name from allFilesMeta to determine the correct bitstream filter
+              const streamInfo = getStream();
+              const codecName = streamInfo?.codec_name;
 
-                const sourceCrop = codecName === 'h264' || codecName === 'hevc' ? await readSourceVideoCrop(fileId, streamId, codecName) : { left: 0, right: 0, top: 0, bottom: 0 };
-                const crop = addVideoCrops(sourceCrop, { left, right, top, bottom });
-                const cropParams = `crop_left=${crop.left}:crop_right=${crop.right}:crop_top=${crop.top}:crop_bottom=${crop.bottom}`;
-                if (codecName === 'h264') {
-                  bitstreamFilters.push(`h264_metadata=${cropParams}`);
-                } else if (codecName === 'hevc') {
-                  bitstreamFilters.push(`hevc_metadata=${cropParams}`);
-                }
+              const sourceCrop = codecName === 'h264' || codecName === 'hevc' ? await readSourceVideoCrop(fileId, streamId, codecName) : { left: 0, right: 0, top: 0, bottom: 0 };
+              const crop = addVideoCrops(sourceCrop, { left, right, top, bottom });
+              const cropParams = `crop_left=${crop.left}:crop_right=${crop.right}:crop_top=${crop.top}:crop_bottom=${crop.bottom}`;
+              if (codecName === 'h264') {
+                bitstreamFilters.push(`h264_metadata=${cropParams}`);
+              } else if (codecName === 'hevc') {
+                bitstreamFilters.push(`hevc_metadata=${cropParams}`);
               }
             }
 
             // Lossless aspect ratio (SAR) via codec bitstream metadata (#643)
-            if (streamParams.aspectRatio) {
+            if (isAspectRatioActive(streamParams.aspectRatio)) {
               const { num, den } = streamParams.aspectRatio;
-              if (num > 0 && den > 0) {
-                const streamInfo = getStream();
-                const codecName = streamInfo?.codec_name;
+              const streamInfo = getStream();
+              const codecName = streamInfo?.codec_name;
 
-                if (codecName === 'h264') {
-                  bitstreamFilters.push(`h264_metadata=sample_aspect_ratio=${num}/${den}`);
-                } else if (codecName === 'hevc') {
-                  bitstreamFilters.push(`hevc_metadata=sample_aspect_ratio=${num}/${den}`);
-                } else {
-                  // Other codecs use display aspect ratio at the container level.
-                  ret.push(`-aspect:${outputIndex}`, `${num}:${den}`);
-                }
-                if ((codecName === 'h264' || codecName === 'hevc') && streamInfo?.width && streamInfo.height) {
-                  // Keep container SAR consistent with SPS SAR; muxers still use the input dimensions.
-                  ret.push(`-aspect:${outputIndex}`, `${streamInfo.width * num}:${streamInfo.height * den}`);
-                }
+              if (codecName === 'h264') {
+                bitstreamFilters.push(`h264_metadata=sample_aspect_ratio=${num}/${den}`);
+              } else if (codecName === 'hevc') {
+                bitstreamFilters.push(`hevc_metadata=sample_aspect_ratio=${num}/${den}`);
+              } else {
+                // Other codecs use display aspect ratio at the container level.
+                ret.push(`-aspect:${outputIndex}`, `${num}:${den}`);
+              }
+              if ((codecName === 'h264' || codecName === 'hevc') && streamInfo?.width && streamInfo.height) {
+                // Keep container SAR consistent with SPS SAR; muxers still use the input dimensions.
+                ret.push(`-aspect:${outputIndex}`, `${streamInfo.width * num}:${streamInfo.height * den}`);
               }
             }
 
@@ -768,8 +772,12 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         await cutEncodeSmartPart({ cutFrom, cutTo, outPath, outFormat, videoCodec, videoBitrate: encCustomBitrate != null ? encCustomBitrate * 1000 : sourceCodecParams.videoBitrate, videoStreamIndex: videoStream.index, videoTimebase: sourceCodecParams.videoTimebase, allFilesMeta, copyFileStreams: copyFileStreamsFiltered, ffmpegExperimental, hasBFrames: sourceCodecParams.videoStream.has_b_frames, overlayCleanup, videoDimensions });
       }
 
+      // used when the final output file was produced by encoding or concat, because they don't transfer the timestamps of the segment
+      const transferSegmentTimestamps = async () => transferTimestamps({ inPath: filePath, outPath: finalOutPath, cutFrom: desiredCutFrom, cutTo, duration: isDurationValid(fileDuration) ? fileDuration : undefined, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart });
+
       const cutEncodeWholePart = async () => {
         await cutEncodeSmartPartWrapper({ cutFrom: desiredCutFrom, cutTo, outPath: finalOutPath });
+        await transferSegmentTimestamps();
         return { path: finalOutPath, created: true };
       };
 
@@ -826,6 +834,8 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
         const { streams: streamsAfterCut } = await readFileFfprobeMeta(losslessPartOutPath);
 
         await concatFiles({ paths: smartCutSegmentsToConcat, outDir: outputDir, outPath: finalOutPath, metadataFromPath: losslessPartOutPath, outFormat, includeAllStreams: true, streams: streamsAfterCut, ffmpegExperimental, preserveMovData, movFastStart, chapters, preserveMetadataOnMerge, videoTimebase, onProgress: onConcatProgress });
+        // concatFiles copied the timestamps of the lossless part (which starts at the next keyframe, not at the segment start)
+        await transferSegmentTimestamps();
         return { path: finalOutPath, created: true };
       } finally {
         await tryDeleteFiles(smartCutSegmentsToConcat);
@@ -837,7 +847,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     } finally {
       if (chaptersPath) await tryDeleteFiles([chaptersPath]);
     }
-  }, [shouldSkipExistingFile, isEncoding, filePath, lossyMode, losslessCutSingle, cutEncodeSmartPart, encCustomBitrate, concatFiles]);
+  }, [shouldSkipExistingFile, isEncoding, filePath, lossyMode, losslessCutSingle, cutEncodeSmartPart, encCustomBitrate, concatFiles, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart]);
 
   const concatCutSegments = useCallback(async ({ customOutDir, outFormat, segmentPaths, ffmpegExperimental, onProgress, preserveMovData, movFastStart, chapterNames, preserveMetadataOnMerge, mergedOutFilePath }: {
     customOutDir: string | undefined,
@@ -1217,7 +1227,7 @@ function useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, trea
     } catch (err) {
       // Unfortunately ffmpeg will exit with code 1 even though it's a success
       // Note: This is kind of hacky:
-      if (err instanceof Error && 'exitCode' in err && 'stderr' in err && err.exitCode === 1 && typeof err.stderr === 'string' && err.stderr.includes('At least one output file must be specified')) return outPaths;
+      if (isExecaError(err) && err.exitCode === 1 && getStdioString(err.stderr)?.includes('At least one output file must be specified')) return outPaths;
       throw err;
     }
     return outPaths;

@@ -1,9 +1,10 @@
 {
   "name": "lossless-cut",
   "productName": "LosslessCut ZKP",
+  "desktopName": "losslesscut.desktop",
   "description": "The swiss army knife of lossless video/audio editing",
   "copyright": "Copyright © 2026 ${author}",
-  "version": "3.69.0-zkp.2",
+  "version": "3.70.2-zkp.1",
   "main": "./out/main/index.js",
   "homepage": "./",
   "type": "module",
@@ -11,11 +12,12 @@
     "clean": "rimraf dist out common-ts-dist main-ts-dist build-resources icon-build",
     "start": "electron-vite preview",
     "dev": "electron-vite dev -w",
-    "download-ffmpeg-darwin-x64": "mkdirp ffmpeg/darwin-x64 && cd ffmpeg/darwin-x64 && wget https://github.com/mifi/ffmpeg-build-script/releases/download/8.0-1/ffmpeg-macos-X64 -O ffmpeg && wget https://github.com/mifi/ffmpeg-build-script/releases/download/8.0-1/ffprobe-macos-X64 -O ffprobe && chmod +x ffmpeg && chmod +x ffprobe",
-    "download-ffmpeg-darwin-arm64": "mkdirp ffmpeg/darwin-arm64 && cd ffmpeg/darwin-arm64 && wget https://github.com/mifi/ffmpeg-build-script/releases/download/8.0-1/ffmpeg-macos-ARM64 -O ffmpeg && wget https://github.com/mifi/ffmpeg-build-script/releases/download/8.0-1/ffprobe-macos-ARM64 -O ffprobe && chmod +x ffmpeg && chmod +x ffprobe",
-    "download-ffmpeg-linux-x64": "mkdirp ffmpeg/linux-x64 && cd ffmpeg/linux-x64 && wget https://github.com/mifi/ffmpeg-builds/releases/download/8.0-1/ffmpeg-n8.0-latest-linux64-gpl-shared-8.0.tar.xz -O ffmpeg-ffprobe.xz && tar -xv -f ffmpeg-ffprobe.xz && mv ffmpeg-n8.0-latest-linux64-gpl-shared-8.0 extracted && mkdirp lib && mv extracted/bin/ffmpeg extracted/bin/ffprobe extracted/lib/lib*.so* lib",
-    "download-ffmpeg-win32-x64": "mkdirp ffmpeg/win32-x64 && cd ffmpeg/win32-x64 && npx download-cli https://github.com/mifi/ffmpeg-builds/releases/download/8.0-1/ffmpeg-n8.0-latest-win64-gpl-shared-8.0.zip --out . --filename ffmpeg-ffprobe.zip && 7z x ffmpeg-ffprobe.zip && mkdirp lib && cd ffmpeg-n8.0-latest-win64-gpl-shared-8.0/bin && npx shx mv ffmpeg.exe ffprobe.exe *.dll ../../lib",
-    "download-ffmpeg-win32-arm64": "mkdirp ffmpeg/win32-arm64 && cd ffmpeg/win32-arm64 && npx download-cli https://github.com/mifi/ffmpeg-builds/releases/download/8.0-1/ffmpeg-n8.0.1-76-gfa4ee7ab3c-winarm64-gpl-shared-8.0.zip --out . --filename ffmpeg-ffprobe.zip && 7z x ffmpeg-ffprobe.zip && mkdirp lib && cd ffmpeg-n8.0.1-76-gfa4ee7ab3c-winarm64-gpl-shared-8.0/bin && npx shx mv ffmpeg.exe ffprobe.exe *.dll ../../lib",
+    "download-ffmpeg-darwin-x64": "node script/downloadFfmpeg.ts darwin-x64",
+    "download-ffmpeg-darwin-arm64": "node script/downloadFfmpeg.ts darwin-arm64",
+    "download-ffmpeg-linux-x64": "node script/downloadFfmpeg.ts linux-x64",
+    "download-ffmpeg-linux-arm64": "node script/downloadFfmpeg.ts linux-arm64",
+    "download-ffmpeg-win32-x64": "node script/downloadFfmpeg.ts win32-x64",
+    "download-ffmpeg-win32-arm64": "node script/downloadFfmpeg.ts win32-arm64",
     "build": "yarn generate-icon && electron-vite build",
     "tsc": "tsc --build",
     "test": "vitest",
@@ -31,6 +33,7 @@
     "generate-icon": "mkdirp icon-build build-resources/appx && node script/generateIcon.ts",
     "generate-licenses": "yarn licenses generate-disclaimer -R > licenses.txt && echo '\n\nffmpeg is licensed under GPL v2+:\n\nhttp://www.gnu.org/licenses/old-licenses/gpl-2.0.html' >> licenses.txt",
     "generate-docs": "node script/generateDocs.ts",
+    "release-notes": "node script/releaseNotes.ts",
     "check-licenses": "node script/checkLicenses.ts",
     "upload-artifacts": "node script/uploadArtifacts.ts",
     "diagnostic:headless": "node script/headlessDiagnostics.mjs",
@@ -72,7 +75,6 @@
     "@types/express": "^5.0.6",
     "@types/leaflet": "^1.9.21",
     "@types/lodash": "^4.17.24",
-    "@types/lodash.debounce": "^4.0.9",
     "@types/luxon": "^3.7.1",
     "@types/mime-types": "^3.0.1",
     "@types/morgan": "^1.9.10",
@@ -93,7 +95,7 @@
     "csv-parse": "^7.0.2",
     "csv-stringify": "^6.7.0",
     "data-uri-to-buffer": "^8.0.0",
-    "electron": "^42.10.0",
+    "electron": "^42.11.15",
     "electron-builder": "26.16.1",
     "electron-vite": "^5.0.0",
     "eslint": "^8.57.1",
@@ -128,7 +130,7 @@
     "react-use": "^17.6.0",
     "sass": "^1.100.0",
     "screenfull": "^6.0.2",
-    "sharp": "^0.35.4",
+    "sharp": "^0.35.5",
     "smpte-timecode": "^1.3.6",
     "sweetalert2": "^11.26.17",
     "sweetalert2-react-content": "^5.1.1",
@@ -138,13 +140,12 @@
     "typescript": "~6.0.3",
     "use-debounce": "^10.1.1",
     "use-trace-update": "^1.3.3",
-    "vite": "7.3.5",
+    "vite": "7.3.7",
     "vitest": "^4.1.11",
     "yargs": "^18.0.0"
   },
   "dependencies": {
     "@electron/remote": "^2.1.3",
-    "@octokit/core": "7.0.6",
     "cue-parser": "^0.3.0",
     "electron-devtools-installer": "^4.0.0",
     "electron-store": "5.1.1",
@@ -155,7 +156,6 @@
     "i18next": "^26.3.0",
     "i18next-fs-backend": "^2.6.6",
     "json5": "^2.2.3",
-    "lodash.debounce": "^4.0.8",
     "mime-types": "^3.0.2",
     "mitt": "patch:mitt@npm%3A3.0.1#~/.yarn/patches/mitt-npm-3.0.1-ce290ffa77.patch",
     "morgan": "^1.12.1",
@@ -187,6 +187,7 @@
       "onlyLoadAppFromAsar": true
     },
     "appId": "com.zkp.losslesscut",
+    "afterPack": "./script/afterPack.ts",
     "artifactName": "${productName}-${os}-${arch}.${ext}",
     "extraResources": [
       {
@@ -327,6 +328,7 @@
         }
       ],
       "extendInfo": {
+        "ITSAppUsesNonExemptEncryption": false,
         "UTExportedTypeDeclarations": [
           {
             "UTTypeIdentifier": "no.mifi.losslesscut.project",
@@ -357,22 +359,8 @@
     },
     "win": {
       "target": [
-        {
-          "arch": "x64",
-          "target": "7z"
-        },
-        {
-          "arch": "x64",
-          "target": "appx"
-        },
-        {
-          "arch": "arm64",
-          "target": "7z"
-        },
-        {
-          "arch": "arm64",
-          "target": "appx"
-        }
+        "7z",
+        "appx"
       ],
       "extraResources": [
         {
@@ -502,6 +490,42 @@
         }
       ],
       "category": "AudioVideo",
+      "mimeTypes": [
+        "video/mp4",
+        "video/x-m4v",
+        "video/quicktime",
+        "video/x-matroska",
+        "video/webm",
+        "video/x-msvideo",
+        "video/x-flv",
+        "video/mpeg",
+        "video/mp2t",
+        "video/ogg",
+        "video/3gpp",
+        "video/3gpp2",
+        "video/x-ms-wmv",
+        "video/x-ms-asf",
+        "application/mxf",
+        "application/vnd.rn-realmedia",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/aac",
+        "audio/flac",
+        "audio/ogg",
+        "audio/x-wav",
+        "audio/x-aiff",
+        "audio/x-ms-wma",
+        "audio/x-matroska",
+        "audio/x-ape",
+        "audio/x-wavpack",
+        "audio/AMR",
+        "audio/AMR-WB",
+        "audio/x-vorbis+ogg",
+        "audio/x-opus+ogg",
+        "audio/x-flac+ogg",
+        "video/x-theora+ogg"
+      ],
       "icon": "icon-build/app-512.png",
       "target": [
         {

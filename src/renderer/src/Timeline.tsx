@@ -30,11 +30,13 @@ import type {
 } from "./types";
 import Button from "./components/Button";
 import type { UseSegments } from "./hooks/useSegments";
-import { keyMap } from "./hooks/useTimelineScroll";
+import { keyMap } from "./timelineWheel";
 
 type CalculateTimelinePercent = (time: number) => string | undefined;
 
 const currentTimeWidth = 1;
+// contrasting outline, so that the cursor/keyframes are visible on top of any segment color, in both light and dark mode #1199
+const outlineShadow = '0 0 0 1px var(--gray-1)';
 
 // eslint-disable-next-line react/display-name
 const Waveform = memo(
@@ -123,49 +125,17 @@ const Waveforms = memo(
 );
 
 // eslint-disable-next-line react/display-name
-const CommandedTime = memo(
-  ({ commandedTimePercent }: { commandedTimePercent: string }) => {
-    const color = "var(--gray-12)";
-    const commonStyle: CSSProperties = {
-      left: commandedTimePercent,
-      position: "absolute",
-      pointerEvents: "none",
-    };
-    return (
-      <>
-        <FaCaretDown
-          style={{
-            ...commonStyle,
-            top: 0,
-            color,
-            fontSize: 14,
-            marginLeft: -7,
-            marginTop: -6,
-          }}
-        />
-        <div
-          style={{
-            ...commonStyle,
-            bottom: 0,
-            top: 0,
-            backgroundColor: color,
-            width: currentTimeWidth,
-          }}
-        />
-        <FaCaretUp
-          style={{
-            ...commonStyle,
-            bottom: 0,
-            color,
-            fontSize: 14,
-            marginLeft: -7,
-            marginBottom: -5,
-          }}
-        />
-      </>
-    );
-  },
-);
+const CommandedTime = memo(({ commandedTimePercent }: { commandedTimePercent: string }) => {
+  const color = 'var(--gray-12)';
+  const commonStyle: CSSProperties = { left: commandedTimePercent, position: 'absolute', pointerEvents: 'none' };
+  return (
+    <>
+      <FaCaretDown style={{ ...commonStyle, top: 0, color, fontSize: 14, marginLeft: -7, marginTop: -6 }} />
+      <div style={{ ...commonStyle, bottom: 0, top: 0, backgroundColor: color, width: currentTimeWidth, boxShadow: outlineShadow }} />
+      <FaCaretUp style={{ ...commonStyle, bottom: 0, color, fontSize: 14, marginLeft: -7, marginBottom: -5 }} />
+    </>
+  );
+});
 
 const timelineHeight = 36;
 
@@ -1249,6 +1219,7 @@ function Timeline({
                   marginLeft: -1,
                   width: 1,
                   background: "var(--gray-10)",
+                  boxShadow: "1px 0 0 var(--gray-1)",
                   pointerEvents: "none",
                 }}
               />
@@ -1309,6 +1280,7 @@ function Timeline({
                 top: 0,
                 backgroundColor: "var(--gray-12)",
                 width: currentTimeWidth,
+                boxShadow: outlineShadow,
                 pointerEvents: "none",
               }}
             />

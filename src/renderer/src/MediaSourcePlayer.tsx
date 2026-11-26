@@ -323,7 +323,7 @@ async function startPlayback({ path, slaveVideo, masterVideo, videoStreamIndex, 
   processChunk();
 }
 
-function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed, onPreviewReady, ffmpegHwaccel, ffmpegPreviewEncoder }: {
+function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, masterVideoRef, mediaSourceQuality, onPreviewFailed, onPreviewReady, ffmpegHwaccel, ffmpegPreviewEncoder, baseVideoStyle }: {
   rotate: number | undefined,
   filePath: string,
   videoStream: FFprobeStream | undefined,
@@ -334,6 +334,7 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
   ffmpegPreviewEncoder: PreviewVideoEncoder,
   onPreviewFailed?: (() => void) | undefined,
   onPreviewReady?: (() => void) | undefined,
+  baseVideoStyle: CSSProperties,
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -461,8 +462,8 @@ function MediaSourcePlayer({ rotate, filePath, videoStream, audioStreams, master
   }, []);
 
   const videoStyle = useMemo<CSSProperties>(() => ({
-    position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, display: 'block', width: '100%', height: '100%', objectFit: 'contain', transform: rotate ? `rotate(${rotate}deg)` : undefined,
-  }), [rotate]);
+    ...baseVideoStyle, position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, display: 'block', transform: rotate ? `rotate(${rotate}deg)` : undefined,
+  }), [baseVideoStyle, rotate]);
 
   return (
     <div style={{ width: '100%', height: '100%', left: 0, right: 0, top: 0, bottom: 0, position: 'absolute', overflow: 'hidden', background: 'black', pointerEvents: 'none' }}>

@@ -9,6 +9,7 @@ import type { KeyBinding, Config } from '../common/types.js';
 import logger from './logger.js';
 import { isWindows, pathExists } from './util.js';
 import { fallbackLng } from './i18nCommon.js';
+import { isIntegrationTestBuild } from './testProfile.js';
 
 const { app } = electron;
 
@@ -173,7 +174,8 @@ const defaults: Config = {
     trashTmpFiles: true, askForCleanup: true, closeFile: true, cleanupAfterExport: false,
   },
   allowMultipleInstances: false,
-  darkMode: true,
+  theme: 'dark',
+  videoFit: 'contain',
   preferStrongColors: false,
   outputFileNameMinZeroPadding: 1,
   cutFromAdjustmentFrames: 0,
@@ -198,7 +200,7 @@ async function lookForNeighbourConfigFile() {
     // https://stackoverflow.com/questions/46307797/how-to-get-the-original-path-of-a-portable-electron-app
     // https://github.com/electron-userland/electron-builder/blob/master/docs/configuration/nsis.md
     if (!isWindows || process.windowsStore) return undefined;
-    const appExeDir = process.env['PORTABLE_EXECUTABLE_DIR'] || dirname(app.getPath('exe'));
+    const appExeDir = (!isIntegrationTestBuild && process.env['PORTABLE_EXECUTABLE_DIR']) || dirname(app.getPath('exe'));
     const customConfigPath = join(appExeDir, configFileName);
     if (await pathExists(customConfigPath)) return appExeDir;
 
@@ -222,6 +224,10 @@ export function set<T extends keyof Config>(key: T, val: Config[T]) {
 
 export function rememberMediaFile(filePath: string) {
   store.set({ lastOpenedMediaFilePath: filePath, lastOpenedDirectoryPath: dirname(filePath) });
+}
+
+export function onDidChange<T extends keyof Config>(key: T, callback: (val: Config[T]) => void) {
+  return store.onDidChange(key, (val) => callback(val as Config[T]));
 }
 
 export function reset<T extends keyof Config>(key: T) {
@@ -313,6 +319,13 @@ export async function init({ customConfigDir }: { customConfigDir: string | unde
     logger.info('Migrating enableTransferTimestamps');
     store.delete('enableTransferTimestamps');
     set('treatOutputFileModifiedTimeAsStart', enableTransferTimestamps ? true : undefined);
+  }
+
+  const darkMode = store.get('darkMode'); // todo remove after a while
+  if (darkMode != null) {
+    logger.info('Migrating darkMode to theme');
+    store.delete('darkMode');
+    set('theme', darkMode ? 'dark' : 'light');
   }
 
   const cleanupChoices = store.get('cleanupChoices'); // todo remove after a while

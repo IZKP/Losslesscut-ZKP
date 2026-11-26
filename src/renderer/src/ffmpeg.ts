@@ -586,7 +586,7 @@ export async function createChaptersFromSegments({ paths, defaultChapterNames, u
         chapters: meta.chapters.map((chapter) => ({
           start: parseFloat(chapter.start_time),
           end: parseFloat(chapter.end_time),
-          name: chapter.tags.title,
+          name: chapter.tags?.title,
         })),
       })),
       defaultNames: defaultChapterNames,

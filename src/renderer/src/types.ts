@@ -11,9 +11,6 @@ export interface ChromiumHTMLAudioElement extends HTMLAudioElement {
   audioTracks?: { id: string, enabled: boolean }[]
 }
 
-export const openFilesActionArgsSchema = z.tuple([z.string().array()]);
-export type OpenFilesActionArgs = z.infer<typeof openFilesActionArgsSchema>
-
 export const goToTimecodeDirectArgsSchema = z.tuple([z.object({ time: z.string() })]);
 export type GoToTimecodeDirectArgs = z.infer<typeof goToTimecodeDirectArgsSchema>
 
@@ -141,7 +138,7 @@ export type CopyfileStreams = {
 
 export interface Chapter { start: number, end: number, name?: string | undefined }
 
-export type LiteFFprobeStream = Pick<FFprobeStream, 'index' | 'codec_type' | 'codec_tag' | 'codec_name' | 'disposition' | 'tags' | 'sample_rate' | 'time_base' | 'width' | 'height'>;
+export type LiteFFprobeStream = Pick<FFprobeStream, 'index' | 'codec_type' | 'codec_tag' | 'codec_name' | 'disposition' | 'tags' | 'sample_rate' | 'time_base' | 'width' | 'height' | 'has_b_frames'>;
 
 export interface FileStats {
   size: number | bigint,

@@ -72,6 +72,7 @@ import {
   getStreamFps,
 } from './ffmpeg';
 import { shouldCopyStreamByDefault, getAudioStreams, getRealVideoStreams, isAudioDefinitelyNotSupported, willPlayerProperlyHandleVideo, doesPlayerSupportHevcPlayback, getSubtitleStreams, enableVideoTrack, enableAudioTrack, canHtml5PlayerPlayStreams, isMatroska } from './util/streams';
+import { needsHvc1Tag } from './util/metadata';
 import { exportEdlFile, readEdlFile, loadLlcProject, askForEdlImport } from './edlStore';
 import { formatYouTube, getFrameCountRaw, formatTsvHuman } from './edlFormats';
 import {
@@ -93,6 +94,7 @@ import {
   getOutFileExtension,
   getSuffixedOutPath,
   calculateTimelinePercent,
+  getFileDir,
 } from './util';
 import getSwal, { errorToast, showPlaybackFailedMessage } from './swal';
 import { adjustRate, adjustRateLinear } from './util/rate-calculator';
@@ -107,8 +109,9 @@ import { rightBarWidth, leftBarWidth, ffmpegExtractWindow, zoomMax } from './uti
 import BigWaveform from './components/BigWaveform';
 
 import type { BatchFile, Chapter, EdlExportType, EdlFileType, EdlImportType, FfmpegCommandLog, FilesMeta, FileStats, FolderPlaylistSortMode, OverlayCleanupRegion, OverlayCleanupSettings, ParamsByFile, PlaybackMode, SegmentBase, SegmentColorIndex, SegmentTags, StateSegment, TunerType } from './types';
-import { goToTimecodeDirectArgsSchema, openFilesActionArgsSchema } from './types';
+import { goToTimecodeDirectArgsSchema } from './types';
 import type { CaptureFormat, KeyboardAction, ApiActionRequest } from '../../common/types.js';
+import { openFilesActionArgsSchema } from '../../common/types.js';
 import type { FFprobeChapter, FFprobeStream } from '../../common/ffprobe.js';
 import { parseFfprobeDuration } from '../../common/util.js';
 
@@ -130,7 +133,9 @@ import useHtml5ify from './hooks/useHtml5ify';
 import WhatsNew from './components/WhatsNew';
 import mainApi from './mainApi.js';
 import { findAdjacentPlaylistFile } from './util/playlist';
+import { getPreviewContentRect } from './util/previewFit';
 import type { AppEvent } from '../../main/index.js';
+import { parse as parsePath, join as pathJoin, basename, dirname, extname } from './util/path';
 
 const electron = window.require('electron');
 const { ipcRenderer, webUtils } = electron;
@@ -138,7 +143,6 @@ const electronRemote = window.require('@electron/remote');
 const { lstat, readdir, mkdir, writeFile, copyFile, rm, rename: renameFsPath } = window.require('node:fs/promises');
 const { watch: watchFs }: typeof import('fs') = window.require('node:fs');
 const { execFile }: typeof import('child_process') = window.require('node:child_process');
-const { parse: parsePath, join: pathJoin, basename, dirname, extname } = window.require('node:path');
 
 const { hasDisabledNetworking, pathToFileURL, lossyMode, configStore } = window.require('@electron/remote').require('./index.js');
 
@@ -816,8 +820,8 @@ function App() {
   const reportedMissingCurrentFileRef = useRef<string>(undefined);
 
   const allUserSettings = useUserSettingsRoot();
-  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, playbackBufferCount, playbackBufferBudgetMb, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, darkMode, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel, ffmpegPreviewEncoder } = allUserSettings.settings;
-  const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, setLoopCurrentVideo, setLoopCurrentSegment, prefersReducedMotion } = allUserSettings;
+  const { captureFormat, customOutDir, keyframeCut, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, autoMerge, timecodeFormat, invertCutSegments, autoExportExtraStreams, askBeforeClose, enableImportChapters, enableAskForFileOpenAction, playbackVolume, autoPlayNextFolderPlaylistFile, autoAdvanceOnCurrentFileRemoved, enablePlaybackCopyFallback, playbackBufferCount, playbackBufferBudgetMb, loopCurrentVideo, loopCurrentSegment, autoSaveProjectFile, wheelSensitivity, waveformHeight, invertTimelineScroll, language, ffmpegExperimental, hideNotifications, hideOsNotifications, autoLoadTimecode, autoDeleteMergedSegments, exportConfirmEnabled, segmentsToChapters, simpleMode, cutFileTemplate, cutMergedFileTemplate, mergedFileTemplate, keyboardSeekAccFactor, keyboardNormalSeekSpeed, keyboardSeekSpeed2, keyboardSeekSpeed3, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, outFormatLocked, safeOutputFileName, enableAutoHtml5ify, segmentsToChaptersOnly, keyBindings, enableSmartCut, customFfPath, storeProjectInWorkingDir, enableOverwriteOutput, mouseWheelZoomModifierKey, mouseWheelFrameSeekModifierKey, mouseWheelKeyframeSeekModifierKey, captureFrameMethod, captureFrameQuality, captureFrameFileNameFormat, enableNativeHevc, cleanupChoices, videoFit, preferStrongColors, outputFileNameMinZeroPadding, cutFromAdjustmentFrames, cutToAdjustmentFrames, waveformMode: waveformModePreference, thumbnailsEnabled, keyframesEnabled, reducedMotion, ffmpegHwaccel, ffmpegPreviewEncoder } = allUserSettings.settings;
+  const { setCaptureFormat, setCustomOutDir, setRecentCustomOutDirs, setKeyframeCut, setPlaybackVolume, setExportConfirmEnabled, setSimpleMode, setOutFormatLocked, setSafeOutputFileName, setKeyBindings, resetKeyBindings, setStoreProjectInWorkingDir, setCleanupChoices, darkMode, toggleDarkMode, setWaveformMode, setThumbnailsEnabled, setKeyframesEnabled, setLoopCurrentVideo, setLoopCurrentSegment, prefersReducedMotion } = allUserSettings;
 
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(!simpleMode);
 
@@ -827,6 +831,8 @@ function App() {
 
   // Note that each action may be multiple key bindings and this will only be the first binding for each action
   const keyBindingByAction = useMemo(() => Object.fromEntries(keyBindings.map((binding) => [binding.action, binding])), [keyBindings]);
+
+  const mainVideoStyle = useMemo<CSSProperties>(() => ({ ...videoStyle, objectFit: videoFit }), [videoFit]);
 
   const { working, setWorking, workingRef, abortWorking } = useLoading();
   const { videoRef, videoContainerRef, playbackRate, setPlaybackRate, outputPlaybackRate, setOutputPlaybackRate, commandedTime, seekAbs, playingRef, getRelevantTime, setPlaying, onSeeked, relevantTime, onStartPlaying, setCommandedTime, setOutputPlaybackRateState, commandedTimeRef, onStopPlaying, onVideoAbort, playerTime, setPlayerTime, playbackMode, setPlaybackMode, playbackModeRef, playing, play, pause, seekRel } = useVideo({ filePath });
@@ -1278,14 +1284,10 @@ function App() {
 
     const videoBounds = video.getBoundingClientRect();
     const containerBounds = container.getBoundingClientRect();
-    const scale = Math.min(videoBounds.width / mainVideoDimensions.width, videoBounds.height / mainVideoDimensions.height);
-    const width = mainVideoDimensions.width * scale;
-    const height = mainVideoDimensions.height * scale;
-    const left = videoBounds.left + ((videoBounds.width - width) / 2) - containerBounds.left;
-    const top = videoBounds.top + ((videoBounds.height - height) / 2) - containerBounds.top;
-
-    return { left, top, width, height };
-  }, [mainVideoDimensions, videoContainerRef, videoRef]);
+    const rect = getPreviewContentRect(videoBounds, mainVideoDimensions, videoFit);
+    if (!rect) return undefined;
+    return { ...rect, left: videoBounds.left - containerBounds.left + rect.left, top: videoBounds.top - containerBounds.top + rect.top };
+  }, [mainVideoDimensions, videoContainerRef, videoRef, videoFit]);
 
   const getOverlayCleanupSelectionPoint = useCallback((event: Pick<PointerEvent, 'clientX' | 'clientY'>) => {
     const contentRect = getOverlayCleanupVideoContentRect();
@@ -3724,6 +3726,8 @@ function App() {
     return fileMeta;
   }, [allFilesMeta, setCopyStreamIdsForPath]);
 
+  const hvc1NeededStreams = useMemo(() => copyFileStreams.flatMap(({ path, streamIds }) => (allFilesMeta[path]?.streams ?? []).filter((stream) => streamIds.includes(stream.index) && needsHvc1Tag({ stream, outFormat: fileFormat, customTag: paramsByFile.get(path)?.paramsByStream.get(stream.index)?.tag }))), [allFilesMeta, copyFileStreams, fileFormat, paramsByFile]);
+
   const updateStreamParams = useCallback<Parameters<typeof StreamsSelector>[0]['updateStreamParams']>((fileId, streamId, setter) => setParamsByFile(produce((draft) => {
     if (!draft.has(fileId)) draft.set(fileId, { metadata: {}, paramsByStream: new Map() });
     const fileMap = draft.get(fileId);
@@ -3942,12 +3946,16 @@ function App() {
 
   const showIncludeExternalStreamsDialog = useCallback(async () => {
     await withErrorHandling(async () => {
-      const { canceled, filePaths } = await showOpenDialog({ properties: ['openFile'], title: t('Include more tracks from other file') });
+      const { canceled, filePaths } = await showOpenDialog({
+        properties: ['openFile'],
+        title: t('Include more tracks from other file'),
+        ...(filePath != null ? { defaultPath: dirname(filePath) } : {}),
+      });
       const [firstFilePath] = filePaths;
       if (canceled || firstFilePath == null) return;
       await addStreamSourceFile(firstFilePath);
     }, i18n.t('Failed to include track'));
-  }, [addStreamSourceFile, t, withErrorHandling]);
+  }, [addStreamSourceFile, filePath, t, withErrorHandling]);
 
   const toggleFullscreenVideo = useCallback(async () => {
     if (!screenfull.isEnabled) {
@@ -4311,10 +4319,10 @@ function App() {
     if (!checkFileOpened()) return;
 
     await withErrorHandling(async () => {
-      const edl = await askForEdlImport({ type, fps: detectedFps, fileDuration });
+      const edl = await askForEdlImport({ type, fps: detectedFps, fileDuration, defaultPath: type === 'llc' ? getOutDir(customOutDir, filePath) : getFileDir(filePath) });
       if (edl.length > 0) loadCutSegments({ segments: edl, append: true, clampDuration: fileDuration });
     }, i18n.t('Failed to import project file'));
-  }, [checkFileOpened, detectedFps, fileDuration, loadCutSegments, withErrorHandling]);
+  }, [checkFileOpened, customOutDir, detectedFps, fileDuration, filePath, loadCutSegments, withErrorHandling]);
 
   useEffect(() => {
     const openFiles = (filePaths: string[]) => { userOpenFiles(filePaths.map((p) => resolvePathIfNeeded(p))); };
@@ -4639,7 +4647,7 @@ function App() {
                       volume={playbackVolume}
                       rate={playbackRate}
                       style={{
-                        ...videoStyle,
+                        ...mainVideoStyle,
                         ...(fullscreenActive ? { width: '100%', height: '100%', maxWidth: 'none', maxHeight: 'none' } : {}),
                       }}
                       src={fileUri}
@@ -4661,7 +4669,7 @@ function App() {
                     </PreparedVideo>
 
                     {playbackFilePath != null && compatPlayerEnabled && <MediaSourcePlayer rotate={effectiveRotation} filePath={playbackMediaFilePath ?? filePath!} videoStream={activeVideoStream} audioStreams={activeAudioStreams} masterVideoRef={videoRef}
-                        ffmpegHwaccel={ffmpegHwaccel} ffmpegPreviewEncoder={ffmpegPreviewEncoder} mediaSourceQuality={mediaSourceQuality} onPreviewFailed={handleCompatPreviewFailed}
+                        ffmpegHwaccel={ffmpegHwaccel} ffmpegPreviewEncoder={ffmpegPreviewEncoder} baseVideoStyle={mainVideoStyle} mediaSourceQuality={mediaSourceQuality} onPreviewFailed={handleCompatPreviewFailed}
                         onPreviewReady={handleCompatPreviewReady} />}
 
                     {playbackCopyCoverUri != null && (
@@ -4675,7 +4683,7 @@ function App() {
                         onCanPlay={handlePlaybackCopyPreloaded}
                         onTransitionEnd={handlePlaybackCopyCoverTransitionEnd}
                         style={{
-                          ...videoStyle,
+                          ...mainVideoStyle,
                           position: 'absolute',
                           inset: 0,
                           zIndex: 2,
@@ -4698,7 +4706,7 @@ function App() {
                     ref={videoTransitionCanvasRef}
                     onTransitionEnd={handleVideoTransitionEnd}
                     style={{
-                      ...videoStyle,
+                      ...mainVideoStyle,
                       position: 'absolute',
                       inset: 0,
                       zIndex: 20,
@@ -5045,7 +5053,7 @@ function App() {
 
               {/* Dialogs */}
 
-              <ExportConfirm areWeCutting={areWeCutting} segmentsOrInverse={segmentsOrInverse} segmentsToExport={segmentsToExport} willMerge={willMerge} visible={exportConfirmOpen} onClosePress={closeExportConfirm} onExportConfirm={onExportConfirm} renderOutFmt={renderOutFmt} outputDir={outputDir} numStreamsTotal={numStreamsTotal} numStreamsToCopy={numStreamsToCopy} onShowStreamsSelectorClick={handleShowStreamsSelectorClick} outFormat={fileFormat} cutFileTemplate={cutFileTemplateOrDefault} cutMergedFileTemplate={cutMergedFileTemplateOrDefault} generateCutFileNames={generateCutFileNames} generateCutMergedFileNames={generateCutMergedFileNames} currentSegIndexSafe={currentSegIndexSafe} mainCopiedThumbnailStreams={mainCopiedThumbnailStreams} needSmartCut={needSmartCut} isEncoding={isEncoding} encBitrate={encBitrate} setEncBitrate={setEncBitrate} toggleSettings={toggleSettings} outputPlaybackRate={outputPlaybackRate} lossyMode={lossyMode} overlayCleanup={overlayCleanup} setOverlayCleanup={setOverlayCleanup} mainVideoDimensions={mainVideoDimensions} neighbouringKeyFrames={neighbouringKeyFrames} findNearestKeyFrameTime={findNearestKeyFrameTime} onSelectOverlayCleanupArea={startOverlayCleanupAreaSelection} />
+              <ExportConfirm hvc1NeededStreams={hvc1NeededStreams} areWeCutting={areWeCutting} segmentsOrInverse={segmentsOrInverse} segmentsToExport={segmentsToExport} willMerge={willMerge} visible={exportConfirmOpen} onClosePress={closeExportConfirm} onExportConfirm={onExportConfirm} renderOutFmt={renderOutFmt} outputDir={outputDir} numStreamsTotal={numStreamsTotal} numStreamsToCopy={numStreamsToCopy} onShowStreamsSelectorClick={handleShowStreamsSelectorClick} outFormat={fileFormat} cutFileTemplate={cutFileTemplateOrDefault} cutMergedFileTemplate={cutMergedFileTemplateOrDefault} generateCutFileNames={generateCutFileNames} generateCutMergedFileNames={generateCutMergedFileNames} currentSegIndexSafe={currentSegIndexSafe} mainCopiedThumbnailStreams={mainCopiedThumbnailStreams} needSmartCut={needSmartCut} isEncoding={isEncoding} encBitrate={encBitrate} setEncBitrate={setEncBitrate} toggleSettings={toggleSettings} outputPlaybackRate={outputPlaybackRate} lossyMode={lossyMode} overlayCleanup={overlayCleanup} setOverlayCleanup={setOverlayCleanup} mainVideoDimensions={mainVideoDimensions} neighbouringKeyFrames={neighbouringKeyFrames} findNearestKeyFrameTime={findNearestKeyFrameTime} onSelectOverlayCleanupArea={startOverlayCleanupAreaSelection} />
 
               <Dialog.Root open={streamsSelectorShown} onOpenChange={setStreamsSelectorShown}>
                 <Dialog.Portal>
@@ -5056,6 +5064,8 @@ function App() {
 
                     {mainStreams && filePath != null && (
                       <StreamsSelector
+                        outFormat={fileFormat}
+                        confirmDialog={confirmDialog}
                         mainFilePath={filePath}
                         mainFileFormat={mainFileFormat}
                         mainFileChapters={mainFileChapters}
